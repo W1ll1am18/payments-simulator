@@ -36,6 +36,8 @@ A record of the significant design decisions in this project: what was decided, 
 | 028 | Reconciliation checks report, never auto-correct | Planned |
 | 029 | Account categories and cause kinds in lookup tables | Accepted |
 | 030 | Ledger tables share a `ledger_` prefix | Accepted |
+| 031 | Cross-row ledger rules enforced by triggers, and checked again in Java | Accepted |
+| 031 | Cross-row ledger rules enforced by triggers, and checked again in Java | Accepted |
 
 ---
 
@@ -240,6 +242,15 @@ A record of the significant design decisions in this project: what was decided, 
 **Decision:** The three ledger tables are `ledger_account`, `ledger_entry` and `ledger_posting`.
 **Alternatives:** `account`, `entry` and `ledger`. Rejected because `account` clashes with the issuer's and acquirer's own idea of an account in a shared database, and naming the lines table `ledger` would make "the ledger" mean both the whole system and one table.
 **Why:** One consistent pattern that shows which module owns each table, keeps the standard accounting terms (account, entry, posting), and groups the tables together in database tools.
+
+### 031: Cross-row ledger rules enforced by triggers, and checked again in Java
+**Status:** Accepted
+**Context:** Three rules can't be expressed as simple single-column constraints: each entry sums to zero (011), every posting is in its entry's bank (018), and every posting's currency matches its account's (024).
+**Decision:**
+- **Database (V2 migration):** a deferred constraint trigger for zero-sum (checked at commit); row-level `BEFORE INSERT` triggers for bank match and currency match; `BEFORE UPDATE OR DELETE` and `BEFORE TRUNCATE` triggers making `ledger_entry` and `ledger_posting` append-only (013).
+- **Java (`LedgerService`):** the same checks run before anything is inserted, and an `Entry` object can't be constructed unless its lines balance.
+  **Alternatives:** Composite foreign keys for currency match (`(account_id, currency)` referencing `ledger_account (id, currency)`) and bank match (a `bank` column on `ledger_posting` with composite keys to both entry and account). Simpler and visible in the table definition, but adds a repeated `bank` column, and zero-sum still needs a trigger.
+  **Why:** One consistent mechanism for all cross-row rules. The database is the guarantee whatever writes to it (code, future modules, manual SQL); the Java checks give clear errors earlier. Defence in depth.
 
 ---
 
