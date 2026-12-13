@@ -27,17 +27,17 @@ class LedgerSchemaTest {
     @BeforeEach
     void setUp() {
         // Runs inside each test's transaction, so it is rolled back too
-        sam     = account("HARBOUR", "CUSTOMER", null,                 "Sam's account",      "LIABILITY", "AUD");
-        cash    = account("HARBOUR", "INTERNAL", "CASH",               "Cash",               "ASSET",     "AUD");
-        payable = account("HARBOUR", "INTERNAL", "PAYABLE_TO_NETWORK", "Payable to network", "LIABILITY", "AUD");
-        beanCo  = account("LANEWAY", "MERCHANT", null,                 "Bean Co's account",  "LIABILITY", "AUD");
+        sam     = account("NAP", "CUSTOMER", null,                 "Sam's account",      "LIABILITY", "AUD");
+        cash    = account("NAP", "INTERNAL", "CASH",               "Cash",               "ASSET",     "AUD");
+        payable = account("NAP", "INTERNAL", "PAYABLE_TO_NETWORK", "Payable to network", "LIABILITY", "AUD");
+        beanCo  = account("EASTPAC", "MERCHANT", null,                 "Bean Co's account",  "LIABILITY", "AUD");
     }
 
     // ----------Tests ----------
 
     @Test
     void balancedEntryIsAccepted() {
-        long deposit = entry("HARBOUR", "DEPOSIT", 1);
+        long deposit = entry("NAP", "DEPOSIT", 1);
         posting(deposit, sam,  "-200", "AUD");
         posting(deposit, cash,  "200", "AUD");
 
@@ -50,7 +50,7 @@ class LedgerSchemaTest {
 
     @Test
     void singlePostingEntryIsRejected() {
-        long capture = entry("HARBOUR", "CAPTURE", 7);
+        long capture = entry("NAP", "CAPTURE", 7);
         posting(capture, sam, "50", "AUD");
 
         assertThatThrownBy(this::runDeferredChecks)
@@ -59,7 +59,7 @@ class LedgerSchemaTest {
 
     @Test
     void unbalancedEntryIsRejected() {
-        long capture = entry("HARBOUR", "CAPTURE", 7);
+        long capture = entry("NAP", "CAPTURE", 7);
         posting(capture, sam,      "50", "AUD");
         posting(capture, payable, "-40", "AUD");
 
@@ -69,7 +69,7 @@ class LedgerSchemaTest {
 
     @Test
     void postingToAnotherBanksAccountIsRejected() {
-        long capture = entry("HARBOUR", "CAPTURE", 7);
+        long capture = entry("NAP", "CAPTURE", 7);
 
         assertThatThrownBy(() -> posting(capture, beanCo, "-50", "AUD"))
                 .hasMessageContaining("is not allowed in entry");
@@ -77,14 +77,113 @@ class LedgerSchemaTest {
 
     @Test
     void sameCauseCannotBePostedTwice() {
-        entry("HARBOUR", "CAPTURE", 7);
+        entry("NAP", "CAPTURE", 7);
 
-        assertThatThrownBy(() -> entry("HARBOUR", "CAPTURE", 7))
+        assertThatThrownBy(() -> entry("NAP", "CAPTURE", 7))
                 .hasMessageContaining("entry_cause_posted_once");
     }
 
     @Test
     void emptyEntryIsRejected() {
+        entry("NAP", "CAPTURE", 7);
+        assertThatThrownBy(this::runDeferredChecks).hasMessageContaining("at least 2");
+    }
+
+    @Test
+    void zeroAmountIsRejected() {
+        long capture = entry("NAP", "CAPTURE", 7);
+        assertThatThrownBy(() -> posting(capture, sam, "0", "AUD"))
+                .hasMessageContaining("posting_amount_not_zero");
+    }
+
+    @Test
+    void postingCurrencyMustMatchAccount() {
+        long capture = entry("NAP", "CAPTURE", 7);
+        assertThatThrownBy(() -> posting(capture, sam, "50", "USD"))
+                .hasMessageContaining("does not match account");
+    }
+
+    @Test
+    void entryCannotMixCurrencies() {
+        long usdCash = account("NAP", "INTERNAL", "USD_CASH", "USD cash", "ASSET", "USD");
+        long capture = entry("NAP", "CAPTURE", 7);
+        posting(capture, sam,      "50", "AUD");
+        posting(capture, usdCash, "-50", "USD");   // each matches its own account, but the entry mixes currencies
+
+        assertThatThrownBy(this::runDeferredChecks).hasMessageContaining("one currency per entry");
+    }
+
+    @Test
+    void unknownCauseKindIsRejected() {
+        assertThatThrownBy(() -> entry("NAP", "Capture", 8))
+                .hasMessageContaining("cause_kind_fkey");
+    }
+
+    @Test
+    void postingsCannotBeUpdated() {
+        long deposit = validDeposit();
+        assertThatThrownBy(() -> jdbc.sql("UPDATE ledger_posting SET amount = 1000 WHERE entry_id = ?")
+                .param(deposit).update())
+                .hasMessageContaining("append-only");
+    }
+
+    @Test
+    void postingsCannotBeDeleted() {
+        long deposit = validDeposit();
+        assertThatThrownBy(() -> jdbc.sql("DELETE FROM ledger_posting WHERE entry_id = ?")
+                .param(deposit).update())
+                .hasMessageContaining("append-only");
+    }
+
+    @Test
+    void entriesCannotBeUpdated() {
+        long deposit = validDeposit();
+        assertThatThrownBy(() -> jdbc.sql("UPDATE ledger_entry SET description = 'changed' WHERE id = ?")
+                .param(deposit).update())
+                .hasMessageContaining("append-only");
+    }
+
+    @Test
+    void postingsCannotBeTruncated() {
+        validDeposit();
+        runDeferredChecks();
+
+        assertThatThrownBy(() -> jdbc.sql("TRUNCATE ledger_posting").update())
+                .hasMessageContaining("append-only");
+    }
+
+    @Test
+    void oneCashAccountPerBank() {
+        assertThatThrownBy(() -> account("NAP", "INTERNAL", "CASH", "Cash 2", "ASSET", "AUD"))
+                .hasMessageContaining("account_code_unique_per_bank");
+    }
+
+    @Test
+    void internalAccountNeedsCode() {
+        assertThatThrownBy(() -> account("NAP", "INTERNAL", null, "Mystery", "ASSET", "AUD"))
+                .hasMessageContaining("account_code_only_if_internal");
+    }
+
+    @Test
+    void postingCannotUnbalanceAnEarlierEntry() {
+        long deposit = validDeposit();
+        runDeferredChecks();                 // entry checked and accepted, as if committed
+
+        //Checks run straight away for the rest of this transaction
+        assertThatThrownBy(() -> posting(deposit, sam, "-10", "AUD"))
+                .hasMessageContaining("does not balance");
+    }
+
+    /** Documents the V3 limitation: the database rounds extra decimals instead of rejecting them. */
+    @Test
+    void databaseRoundsExtraDecimals() {
+        long deposit = entry("NAP", "DEPOSIT", 1);
+        posting(deposit, sam,  "-50.005", "AUD");
+        posting(deposit, cash,  "50.01",  "AUD");
+
+        BigDecimal stored = jdbc.sql("SELECT amount FROM ledger_posting WHERE account_id = ?")
+                .param(sam).query(BigDecimal.class).single();
+        assertThat(stored).isEqualByComparingTo("-50.01");   // silently rounded: this is why Java must reject it
     }
 
     // ---------- Helpers ----------
@@ -113,6 +212,13 @@ class LedgerSchemaTest {
             VALUES (?, ?, ?, ?)""")
             .params(entryId, accountId, new BigDecimal(amount), currency)
             .update();
+    }
+
+    long validDeposit() {
+        long deposit = entry("NAP", "DEPOSIT", 1);
+        posting(deposit, sam,  "-200", "AUD");
+        posting(deposit, cash,  "200", "AUD");
+        return deposit;
     }
 
     /** Forces the deferred (commit-time) triggers to run now, because the test never commits. */
