@@ -1,4 +1,6 @@
-package io.github.w1ll1am18.paymentssimulator.ledger;
+package io.github.w1ll1am18.paymentssimulator.ledger.records;
+
+import io.github.w1ll1am18.paymentssimulator.ledger.enums.CauseKind;
 
 //Why an entry exists: the kind of event and its ID in its own table.
 public record Cause(CauseKind kind, long id) {

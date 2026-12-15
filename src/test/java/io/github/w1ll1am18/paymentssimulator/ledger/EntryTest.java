@@ -1,9 +1,12 @@
 package io.github.w1ll1am18.paymentssimulator.ledger;
 
+import io.github.w1ll1am18.paymentssimulator.ledger.enums.Bank;
+import io.github.w1ll1am18.paymentssimulator.ledger.records.Cause;
+import io.github.w1ll1am18.paymentssimulator.ledger.records.Entry;
+import io.github.w1ll1am18.paymentssimulator.ledger.records.Posting;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
-import java.util.ArrayList;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThatThrownBy;

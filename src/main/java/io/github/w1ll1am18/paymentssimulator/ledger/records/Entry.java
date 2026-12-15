@@ -1,4 +1,6 @@
-package io.github.w1ll1am18.paymentssimulator.ledger;
+package io.github.w1ll1am18.paymentssimulator.ledger.records;
+
+import io.github.w1ll1am18.paymentssimulator.ledger.enums.Bank;
 
 import java.math.BigDecimal;
 import java.util.List;

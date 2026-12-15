@@ -1,6 +1,11 @@
 package io.github.w1ll1am18.paymentssimulator.ledger;
 
 import io.github.w1ll1am18.paymentssimulator.PostgresTestConfig;
+import io.github.w1ll1am18.paymentssimulator.ledger.enums.Bank;
+import io.github.w1ll1am18.paymentssimulator.ledger.exceptions.InsufficientFundsException;
+import io.github.w1ll1am18.paymentssimulator.ledger.records.Cause;
+import io.github.w1ll1am18.paymentssimulator.ledger.records.Entry;
+import io.github.w1ll1am18.paymentssimulator.ledger.records.Posting;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -9,6 +14,7 @@ import org.springframework.context.annotation.Import;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.context.transaction.TestTransaction;
 import org.springframework.transaction.IllegalTransactionStateException;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
@@ -19,7 +25,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 @SpringBootTest
 @Import(PostgresTestConfig.class)
-@Transactional          // each test rolls back; also gives post() the transaction it requires
+@Transactional(isolation = Isolation.SERIALIZABLE)          // post() refuses anything weaker
 class LedgerServiceTest {
 
     @Autowired LedgerService ledger;

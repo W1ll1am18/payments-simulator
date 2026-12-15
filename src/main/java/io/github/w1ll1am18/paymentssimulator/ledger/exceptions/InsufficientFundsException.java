@@ -1,4 +1,4 @@
-package io.github.w1ll1am18.paymentssimulator.ledger;
+package io.github.w1ll1am18.paymentssimulator.ledger.exceptions;
 
 public class InsufficientFundsException extends RuntimeException {
     public InsufficientFundsException(String message) {

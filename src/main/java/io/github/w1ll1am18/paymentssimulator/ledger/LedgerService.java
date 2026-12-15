@@ -1,5 +1,10 @@
 package io.github.w1ll1am18.paymentssimulator.ledger;
 
+import io.github.w1ll1am18.paymentssimulator.ledger.enums.Bank;
+import io.github.w1ll1am18.paymentssimulator.ledger.enums.SystemAccount;
+import io.github.w1ll1am18.paymentssimulator.ledger.exceptions.InsufficientFundsException;
+import io.github.w1ll1am18.paymentssimulator.ledger.records.Entry;
+import io.github.w1ll1am18.paymentssimulator.ledger.records.Posting;
 import org.jspecify.annotations.NonNull;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
@@ -13,9 +18,11 @@ import java.util.*;
 public class LedgerService {
 
     private final JdbcClient jdbc;
+    private final SerializableTx tx;
 
-    public LedgerService(JdbcClient jdbc) {
+    public LedgerService(JdbcClient jdbc, SerializableTx tx) {
         this.jdbc = jdbc;
+        this.tx = tx;
     }
 
     /**
@@ -27,6 +34,7 @@ public class LedgerService {
      */
     @Transactional(propagation = Propagation.MANDATORY)
     public long post(Entry entry) {
+        tx.requireSerializable(); //Require transaction to be SERIALIZABLE
         // 1. Load every account used by the entry's
         //    Reject if any account doesn't exist, belongs to a different bank than entry.bank(),
         //    or has a different currency than entry.currency().
