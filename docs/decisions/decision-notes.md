@@ -261,4 +261,8 @@ Every status change has to be written with the condition. If someone writes an u
 ---
 
 ## Defaults (not logged)
-Java 25, Maven, YAML config, Postgres 18 in Docker Compose, Flyway migrations, Testcontainers (real Postgres in tests, because the rules live in Postgres triggers), runs locally, AUD only, ledger_ table prefixes, lookup tables for fixed lists, bank codes and fictional bank names, environment variables for local credentials, JdbcClient for SQL.
+Java 25, Maven, YAML config, Postgres 18 in Docker Compose, Flyway migrations, Testcontainers (real Postgres in tests, because the rules live in Postgres triggers), runs locally, AUD only, ledger_ and issuer_ table prefixes, lookup tables for fixed lists, bank codes and fictional bank names, environment variables for local credentials, JdbcClient for SQL.
+
+Foreign keys point from issuer tables to ledger tables, the same direction the code calls in: the issuer uses the ledger, and the ledger knows nothing about the issuer. (The ledger's cause_id has no foreign key for the opposite reason.)
+
+Card numbers are fake and stored as plain text. In production, card data rules (PCI DSS) mean the full number would be stored as a token, with only the last four digits visible. Interview line: "in production this would be a token, and only the last four digits would be visible."
