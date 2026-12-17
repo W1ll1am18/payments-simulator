@@ -1,99 +1,264 @@
 # Decision Notes: Payments Simulator
 
-Rough notes written while building. At the end of each milestone they get polished into final log entries (Problem, Options, Choice, Trade off, Proof). Target: about 10 logged decisions for the whole project.
+Rough notes I write while building. At the end of each milestone I polish them into final entries (Problem, Options, Choice, Trade off, Proof). Target: about 10 decisions for the whole project.
 
-## Planned entries
+## Status
 
-| # | Entry | Status |
+| # | Decision | Status |
 |---|---|---|
-| 1 | Ledger design: double entry with calculated balances (headline decision) | Rough note done |
+| 1 | Ledger design (headline) | Rough note done |
 | 2 | How money is stored | Rough note done; V3 migration done |
 | 3 | Audit trail | Rough note done |
 | 4 | Where rules are enforced | Rough note done |
-| 5 | Holds outside the ledger | Rough note done 16 Dec, including expiry |
-| 6 | Concurrency control for balance checks (headline decision) | Rough note done; wrapper and tests built; proof measured; mini mock done 16 Dec |
+| 5 | Holds outside the ledger | Rough note done 16 Dec, with expiry and the active_hold view |
+| 6 | Concurrency control for balance checks (headline) | Rough note done; built; proof measured; mini mock done 16 Dec |
 | 7 | Architecture: modular monolith and in process message bus | To write |
-| 8 | Idempotency (headline decision) | Rough note done for the ledger half; proof measured; request keys in milestone 2 |
-| 9 | Payment status as a state machine | Milestone 1, next gate |
+| 8 | Idempotency (headline) | Ledger half done and measured; request keys in milestone 2 |
+| 9 | Authorisation status as a state machine | Rough note done 17 Dec |
 | 10 | Timeouts, retries and reversals | Milestone 2 |
 
-## Rough notes
+---
 
-### 1. Ledger design
-Problem: track balances so they are always correct and explainable.
-Options: balance column; balance column plus transaction log; double entry ledger with balances calculated from postings.
-Choice: double entry. Every entry's lines sum to zero, so money cannot be created or lost, and the database enforces it. Balances are calculated, so they cannot drift from the history, and past balances can be calculated.
-Trade off: more rows and more complex writes; adding up postings gets slower as history grows (fix later with a cached balance checked against the sum).
-Proof: 18 schema tests passing against real Postgres (Testcontainers), including balanced, single posting, empty and unbalanced entries; Sam's postings sum to minus 150, shown as 150.
+## 1. Ledger design (headline)
 
-### 2. How money is stored
-Problem: money must be exact; fractions of a cent must never be silently rounded into or out of existence.
-Options: NUMERIC(19,2); NUMERIC(19,4) with a cents check; BIGINT cents.
-Choice: NUMERIC(19,2), because AUD has 2 decimal places and it avoids converting by 100 everywhere. Java rejects any amount with more than 2 decimal places (setScale with UNNECESSARY), because Postgres silently rounds extra decimals on insert. HALF_EVEN is used only when calculating fees.
-Trade off: the database alone cannot catch extra decimals, so correctness depends on every write going through LedgerService.
-Proof: schema test databaseRoundsExtraDecimals documents that Postgres rounds 50.005 to 50.01 silently. EntryTest.postingRejectsMoreThanTwoDecimalPlaces shows Java rejects 10.499 before it reaches the database.
+**Problem**
+I need balances that are always correct and that I can explain.
 
-### 3. Audit trail
-Problem: money history must be trustworthy evidence: complete, explainable (what, when, why) and impossible to quietly change.
-Options: allow edits with no history; allow edits and copy old values into a history table; append only tables with corrections as reversing entries.
-Choice: append only, enforced by database triggers on ledger_entry and ledger_posting. The ledger is the history, so they can never disagree, and corrections appear as visible reversing entries. Every entry records when (created_at) and why (cause_kind, cause_id).
-Trade off: no quick fixes (a correction needs a reversing entry plus a correct one); data grows forever; no record of who made a change; a database superuser could still disable the triggers. The ledger holds no personal details, so deletion requests don't conflict with it.
-Proof: schema tests show UPDATE and DELETE are rejected on ledger_posting, UPDATE on ledger_entry, and TRUNCATE on ledger_posting (part of the 18 passing tests). Later: a reversal test where the balance returns to its starting value and both entries remain.
+**Options**
+1. A balance column on each account
+2. A balance column plus a transaction log
+3. A double entry ledger, with balances calculated from postings
 
-### 4. Where rules are enforced
-Problem: the money rules (balanced entries, one bank's books per entry, matching currency, append only, whole cents) must never be broken, whatever writes the data.
-Options: database only (constraints and triggers); application only (Java); both.
-Choice: both. The database is the last line of defence: it holds even if data arrives through manual SQL, a future module that skips LedgerService, or a bug. Java checks first and fails earlier with clearer errors. Some rules can only live in Java: rejecting extra decimals (Postgres rounds them silently) and checking available balance against holds. The frontend only gives friendly feedback; it is never relied on, because anyone can bypass it.
-Insufficient funds: the ledger's balance check is a safety net, not the business decision, because it only sees the posted balance, not holds. The decline happens in the issuer at authorisation, against available balance (posted minus active holds), and is saved as a declined authorisation that commits normally. If the ledger check ever fires, something upstream is broken (for example a capture larger than its hold), so the whole transaction rolls back. The issuer never catches the ledger's exception to produce a decline.
-Trade off: rules are written twice and can drift apart; trigger logic is hidden from someone reading only the Java; changing a rule needs a migration; every posting insert runs extra lookups and a sum at commit (fine at simulator scale).
-Proof: 18 schema tests insert bad data with raw SQL, bypassing Java entirely, and the database rejects every case. EntryTest (4 plain unit tests, no database) shows Java rejects a single posting entry, an entry off by one cent, and more than 2 decimal places, and accepts a balanced entry.
+**Choice: double entry**
+Every entry's lines sum to zero, so money can't be created or lost, and the database enforces that. Balances are calculated from the postings, so they can't drift away from the history, and I can work out what a balance was at any point in the past.
 
-### 5. Holds outside the ledger
-Problem: when Sam taps his card, the issuer approves and reserves the money, but nothing has moved yet. Sam's available balance must drop straight away so he can't spend the same money twice, while his posted balance (what the bank actually owes him) stays the same until the capture.
-Options: holds as pending entries in the ledger; a single held amount column on the account; one row per authorisation in the issuer, where an approved authorisation is the hold.
-Choice: one row per authorisation in the issuer. The ledger records only money that has really moved, so reconciliation never has to separate moved money from reserved money. Each hold can be captured, partly captured, released or expire on its own (hold 60, capture 35, release the other 25). A single held amount column can't tell holds apart, so one hold can't be released or captured by itself. Pending ledger entries would need extra entries for every release, expiry or amount change.
-Expiry: a hold that is never captured or released must not block Sam's money forever. Options: a background job that marks old holds EXPIRED; store expires_at on the authorisation and treat a hold as inactive once that time has passed, checked whenever it is read; both together. Chosen: both together, with clear roles. The time check decides whether a hold counts, in every money query (available balance, capture, release), written in exactly one place so no query can forget it. A later tidy up job only sets the status to EXPIRED for people and the visualiser; if it fails or runs late, no money is wrong. Only the time check is built in milestone 1; the job waits until the visualiser needs it. Rejected: the job alone, because between the deadline and the next run (or forever, if the job stops) Sam's money stays blocked. The window is a fixed setting (7 days by default) so scenarios can shorten it.
-Trade off: available balance (posted minus active holds) now comes from two tables in two modules, so the database triggers can't protect it. The rule lives only in the issuer's Java, and the check must read both tables in one SERIALIZABLE transaction (the reason for decision 6). A capture must mark the hold captured and post the ledger entry in the same transaction; otherwise the money is counted twice (still held and also posted) or not at all. The status column alone can be misleading (APPROVED for a hold that has already expired) until the tidy up job exists.
-Proof (planned): issuer double spend test: posted 300, an active hold of 100, two holds of 150 at once, exactly one approved. A full capture leaves available balance unchanged (the hold drops out and the posting comes in). A partial capture releases the rest. A hold whose expires_at is already in the past does not reduce available balance, and a capture against it is refused.
+**Trade off**
+More rows and more complex writes. Adding up postings also gets slower as history grows. The usual fix, if I ever need it, is a cached balance on the account that gets checked against the sum.
 
-### 6. Concurrency control for balance checks (headline decision)
-Problem: two operations taking money from the same account at the same moment both read the old balance, so both pass the check and the account overspends (two 150 withdrawals against 200 leave minus 100).
-Options: row lock with SELECT FOR UPDATE (the second operation waits); optimistic locking with a version column (nothing waits; a version mismatch at write time means retry; fastest when clashes are rare); SERIALIZABLE isolation (nothing waits; Postgres cancels one transaction at commit with SQL state 40001 and the code retries it).
-Choice: SERIALIZABLE. Available balance comes from two tables (ledger postings and active holds in the authorisation table). With row locks, every path touching either table must remember to take the right lock, and a forgotten lock silently brings the race back. SERIALIZABLE detects the clash whether or not anyone remembered. It also adds no columns, and with an insert only ledger, deadlocks become very unlikely.
-Retry design:
-* Where: the retry loop sits outside the transaction, so every attempt gets a fresh one. After 40001 Postgres treats the transaction as dead and rejects every further statement. With SERIALIZABLE the error often arrives at commit, which in Spring happens after the method returns, so a retry inside the method would never even see it. The wrapper refuses to start if a transaction is already active. Watch for calls inside the same class skipping Spring's transaction wrapper.
-* What: retry only SQL states 40001 (serialization failure) and 40P01 (deadlock), checked on the SQLException itself, not on Spring's exception class names. Never retry business outcomes (insufficient funds is a decline) or bugs (trigger failures). A duplicate cause means already posted, so treat it as done.
-* How often: up to 5 attempts, with waits of 10, 20, 40 and 80 ms plus up to 10 ms of random jitter, so two colliding requests don't line up again. The wait gives the other transaction time to finish before the next attempt starts. Worst case is about 200 ms of waiting, well inside a card authorisation timeout.
-* When it gives up: throw RetriesExhaustedException; the issuer declines with a system error reason. Never hang or fail silently.
-* Scope: the retried block does database work only. Messages are sent after commit, because a rollback cannot take back a sent message. Everything the operation reads (balances, the authorisation row) is read inside the retried block, so each attempt decides on fresh data, not on what the cancelled attempt saw.
-* Enforcement: MANDATORY on post() only checks that a transaction exists, not its isolation level. A caller with plain @Transactional runs READ COMMITTED and the race comes back silently, the same weakness used against row locks. Chosen: enforce in Java. Every code path that checks a balance asks Postgres for the current isolation level and refuses unless it is SERIALIZABLE. Rejected: making SERIALIZABLE the database default, because every transaction everywhere would then need retry logic.
-  Trade off: every money transaction must run SERIALIZABLE and go through the retry wrapper; busy accounts cause repeated cancellations; Postgres sometimes cancels transactions that would not really have conflicted (reads are tracked coarsely and the check is cautious), so retries happen even under light load; transactions must stay short, because long ones are more likely to be cancelled after doing their work. The caller's timeout (later, on the message bus) must be longer than the worst case retry time, otherwise the caller gives up and resends while the issuer is still retrying. Indexes on ledger_posting(account_id) and (entry_id) exist and are used, but Postgres tracks reads by page, not by exact row, so accounts whose rows share a page still cancel each other (measured below).
-  Safety: a retry after 40001 is safe on its own, because nothing was committed. Idempotency covers a different case: the first attempt did commit, but the caller never heard back (lost reply, connection dropped during commit). That is entry 8.
-  Why I knew this: in MARS, two requests inserted the same ticker row at once; the losing insert hit a unique constraint, the failure stayed in the session, and the retry crashed on it. Fixed by moving the upsert into its own transaction, so a conflict only rolled back that insert. Alternative fix to be ready to discuss: INSERT ON CONFLICT, which avoids the exception entirely.
-  Proof (measured 15 Dec, LedgerConcurrencyTest and SerializableTxTest):
-* Double spend: two threads forced to read the balance before either writes (a latch to start together, a barrier after the read), each taking 150 from 200. 100 of 100 runs: exactly one capture posted, the other refused after exactly 1 retry, balance 50.
-* Without protection: the same race at READ COMMITTED overspent in 20 of 20 runs (balance minus 100).
-* Enforcement: post() inside a READ COMMITTED transaction is refused and writes nothing.
-* False cancellations: two different accounts at once needed a retry in 100 of 100 runs, even with the index used. Both still succeeded every time.
-* Retry rules: gives up after exactly 5 attempts; retries a deadlock (40P01) and then succeeds; never retries insufficient funds (called once); refuses to run inside another transaction.
+**Proof**
+- 18 schema tests pass against real Postgres (Testcontainers), covering balanced, single posting, empty and unbalanced entries.
+- Sam's postings sum to minus 150 and show to him as 150.
 
-### 8. Idempotency (headline decision)
-Ledger half, built in milestone 1. Request keys come in milestone 2.
-Problem: the same cause (for example one capture) must never be posted twice, because a second entry would move the money twice. Duplicates arrive through retries, duplicate messages or two requests at once.
-Options: check in Java first, then insert (two requests can both check, both find nothing and both insert); a unique constraint on (bank, cause_kind, cause_id) and catch the unique violation (the error aborts the whole transaction, the same bug I hit in MARS); a unique constraint with INSERT ON CONFLICT DO NOTHING RETURNING id (no error; no row back means already posted, so return the existing ID).
-Choice: unique constraint with ON CONFLICT DO NOTHING. The constraint detects the duplicate whatever code path wrote it, in any isolation level, and the transaction stays usable. The entry is inserted before the balance check, because a retry of something already posted must still succeed even if the balance has dropped since.
-Trade off: the duplicate path returns the existing ID without checking the new entry matches the old one (open question). Under SERIALIZABLE, a concurrent duplicate comes back as 40001 instead of no row, so this depends on the retry wrapper. It only protects ledger entries: holds are not ledger entries, so a retried authorisation can still create a second hold until request keys exist in milestone 2.
-Proof (measured 15 Dec):
-* In a row: posting the same cause twice returns the same entry ID and the balance is not doubled; a retry of a posted capture still succeeds after the balance dropped to 0 (LedgerServiceTest).
-* At once: two threads posting the same cause together, 100 of 100 runs: one entry, both callers got the same ID, and every run went through the 40001 and retry path (LedgerConcurrencyTest).
+---
 
-## Open questions from mini mocks
-- Corrections and cause uniqueness: a wrong capture (CAPTURE, 7) can be reversed, but the correct capture can't reuse CAPTURE, 7 because each cause is posted once. Decide later: a single adjustment entry for the difference, or a full reversal plus a correction cause. Not needed for the early January core.
-- Gap found while proving the posting trigger: a later transaction can still add a balanced pair of postings (+10 and minus 10) to an entry committed earlier. Append only blocks UPDATE and DELETE, not new lines on old entries. Options: a trigger that only allows postings in the same transaction as their entry; or rely on LedgerService always writing an entry and its postings together. Decide at the end of milestone 1; mention it as a known gap in entry 3.
-- Prevention belongs in the issuer, not the ledger: a capture must never exceed the authorised (held) amount. Log it with the payment state machine entry (9).
-- Duplicate cause with different content: post() returns the existing ID without checking the new entry matches (same total, same accounts). A bug posting different money under the same cause would go unnoticed. Out of scope for the core; mention as a known gap in entry 8.
-- When I would switch away from SERIALIZABLE (mini mock, 16 Dec): be ready to say at what point false cancellations become too costly, and what I would move to (lock the account row as the one entry point for every money path, or a cached balance on the account row updated under that lock). Not built; an answer to have ready.
-- Confirm why different accounts clash (optional, after milestone 1): inspect SIRead locks in pg_locks during a test transaction, or create many filler accounts between the two test accounts and rerun the different accounts test. Until then, say the page explanation is the likely cause, not a proven one.
+## 2. How money is stored
+
+**Problem**
+Money has to be exact. Fractions of a cent should never appear or disappear because something rounded them quietly.
+
+**Options**
+1. NUMERIC(19,2)
+2. NUMERIC(19,4) with a check that every amount is whole cents
+3. BIGINT cents
+
+**Choice: NUMERIC(19,2)**
+AUD has 2 decimal places, and this saves converting by 100 everywhere. The catch is that Postgres silently rounds extra decimals on insert, so Java rejects any amount with more than 2 decimal places (setScale with UNNECESSARY) before it gets there. HALF_EVEN rounding is only used when calculating fees.
+
+**Trade off**
+The database can't catch extra decimals by itself, so this relies on every write going through LedgerService.
+
+**Proof**
+- databaseRoundsExtraDecimals shows Postgres turning 50.005 into 50.01 without complaining.
+- EntryTest.postingRejectsMoreThanTwoDecimalPlaces shows Java rejecting 10.499 before it reaches the database.
+
+---
+
+## 3. Audit trail
+
+**Problem**
+The money history has to work as evidence. It needs to be complete, explain what happened, when and why, and be impossible to change quietly.
+
+**Options**
+1. Allow edits and keep no history
+2. Allow edits and copy old values into a history table
+3. Append only tables, where corrections are reversing entries
+
+**Choice: append only**
+Database triggers block any change to ledger_entry and ledger_posting. Because the ledger is the history, the two can never disagree, and a correction shows up as a visible reversing entry. Every entry records when it happened (created_at) and why (cause_kind and cause_id).
+
+**Trade off**
+There are no quick fixes: a correction needs a reversing entry plus the correct one. The data grows forever, nothing records who made a change, and a database superuser could still turn the triggers off. On the plus side, the ledger holds no personal details, so deletion requests don't clash with it.
+
+**Proof**
+- Schema tests show UPDATE and DELETE are rejected on ledger_posting, UPDATE on ledger_entry, and TRUNCATE on ledger_posting (part of the 18).
+- Later: a reversal test where the balance goes back to where it started and both entries are still there.
+
+---
+
+## 4. Where rules are enforced
+
+**Problem**
+The money rules (balanced entries, one bank's books per entry, matching currency, append only, whole cents) have to hold no matter what writes the data.
+
+**Options**
+1. Database only, with constraints and triggers
+2. Java only
+3. Both
+
+**Choice: both**
+The database is the last line of defence. It still holds if data comes in through manual SQL, a future module that skips LedgerService, or a bug. Java checks first, so errors show up earlier and are easier to read. A couple of rules can only live in Java: rejecting extra decimals, and checking available balance against holds. The frontend only gives friendly feedback, and I never rely on it because anyone can get around it.
+
+**Insufficient funds**
+The real decline happens in the issuer at authorisation, against available balance (posted minus active holds). It's saved as a declined authorisation and commits normally. The ledger's own balance check is a safety net that only sees the posted balance. If it ever fires, something upstream is broken (like a capture bigger than its hold), so the whole transaction rolls back. The issuer never catches that exception to turn it into a decline.
+
+**Trade off**
+Rules are written twice and can drift apart. Someone reading only the Java won't see the trigger logic. Changing a rule needs a migration. Every posting insert also runs extra lookups and a sum at commit, which is fine at simulator scale.
+
+**Proof**
+- 18 schema tests insert bad data with raw SQL, skipping Java completely, and the database rejects every one.
+- EntryTest (4 unit tests, no database) shows Java rejecting a single posting entry, an entry off by one cent and more than 2 decimal places, and accepting a balanced entry.
+
+---
+
+## 5. Holds outside the ledger
+
+**Problem**
+When Sam taps his card, the issuer approves the payment and reserves the money, but nothing has actually moved yet. His available balance needs to drop straight away so he can't spend the same money twice. His posted balance, which is what the bank really owes him, stays the same until the capture.
+
+**Options**
+1. Holds as pending entries in the ledger
+2. One held amount column on the account
+3. One row per authorisation in the issuer, where an approved authorisation is the hold
+
+**Choice: one row per authorisation**
+The ledger only records money that has really moved, so reconciliation never has to separate moved money from reserved money. Each hold can be captured, partly captured, released or expire on its own, for example hold 60, capture 35, release the other 25. A single held amount column can't tell holds apart, so I couldn't release or capture one hold by itself. Pending ledger entries would need an extra entry for every release, expiry or amount change.
+
+**Expiry**
+A hold that never gets captured or released can't block Sam's money forever, so each hold gets an expires_at. The window is 7 days by default and is a setting, so scenarios can shorten it.
+
+Options:
+1. A background job that marks old holds EXPIRED
+2. Check expires_at whenever a hold is read
+3. Both
+
+I chose both, with each doing a different job. The time check is what decides the money, and every money query (available balance, capture, release) uses it. A tidy up job can come later to set the status to EXPIRED so people and the visualiser can read it. If that job runs late or breaks, no money is wrong, so I'll only build it when the visualiser needs it. The job on its own isn't enough: between the deadline and its next run, or forever if it stops, Sam's money stays blocked.
+
+**One definition of an active hold (plan: a view)**
+The time rule needs to live in one place so no query forgets it. The plan is a view called active_hold, defined as status = 'APPROVED' AND expires_at > now(). A view is just a saved query: it stores nothing and runs fresh every time it's read, so it's always current.
+
+Every money query reads from active_hold. Capture and release also update through it, for example UPDATE active_hold SET status = 'CAPTURED' WHERE id = ?. Postgres adds the view's filter to the update, so an expired, released or already captured hold matches 0 rows, and 0 rows means refuse.
+
+The view only protects queries that use it. A query that goes to authorisation directly skips the rule, so the expiry tests are the real safety net. The alternative is a single Java method that holds the condition. It has the same limit and only covers Java code, while the view also covers manual SQL and other modules. A materialised view is the wrong tool here, because it stores its results and goes stale, the same problem as the job on its own. If someone asks what stops people bypassing the view: a database user with no direct access to authorisation, which is overkill for this project.
+
+**Trade off**
+Available balance now comes from two tables in two modules, ledger postings and issuer holds, so the database triggers can't protect it. That rule lives only in the issuer, and the check has to read both tables in one SERIALIZABLE transaction, which is exactly why I chose SERIALIZABLE in decision 6. A capture also has to mark the hold captured and post the ledger entry in the same transaction. If only one happens, the money is either counted twice (still held and also posted) or not at all. Until the tidy up job exists, the status column on its own can be misleading, showing APPROVED on a hold that has already expired.
+
+**Proof (planned)**
+- Issuer double spend: posted 300, an active hold of 100, and two holds of 150 at once. Exactly one is approved.
+- A full capture leaves available balance unchanged, because the hold drops out as the posting comes in. If it moves, something is being counted twice.
+- A partial capture releases the rest of the hold.
+- A hold with expires_at in the past doesn't reduce available balance, and a capture against it is refused.
+
+---
+
+## 6. Concurrency control for balance checks (headline)
+
+**Problem**
+Two payments hit the same account at the same moment. Both read the old balance, both pass the check, and the account overspends: two 150 withdrawals against 200 leave minus 100.
+
+**Options**
+1. Row lock with SELECT FOR UPDATE. The second payment waits for the first.
+2. Optimistic locking with a version column. Nothing waits, and a version mismatch at write time means retry. Fastest when clashes are rare.
+3. SERIALIZABLE isolation. Nothing waits. Postgres cancels one of the clashing transactions (SQL state 40001) and my code retries it.
+
+**Choice: SERIALIZABLE**
+Available balance comes from two tables, ledger postings and active holds, and there's no single row whose lock naturally covers both. With row locks, every path that touches either table has to remember to lock the same row first, and one forgotten lock silently brings the race back. SERIALIZABLE catches the clash whether anyone remembered or not. It also adds no columns, and with an insert only ledger, deadlocks are very unlikely.
+
+**Retry design**
+- **Where:** the retry loop sits outside the transaction, so every attempt gets a fresh one. After a 40001, Postgres treats the transaction as dead. The error often arrives at commit, which in Spring happens after the method has returned, so a retry inside the method would never even see it. The wrapper refuses to start if a transaction is already open.
+- **What:** only SQL states 40001 (serialization failure) and 40P01 (deadlock), checked on the SQLException itself. Business outcomes like insufficient funds and bugs like trigger failures are never retried. A duplicate cause means it was already posted, so it counts as done.
+- **How often:** up to 5 attempts, waiting 10, 20, 40 and 80 ms plus up to 10 ms of random jitter, so two clashing payments don't line up again. The wait gives the other transaction time to finish. The worst case is about 200 ms, well inside a card authorisation timeout.
+- **Giving up:** throw RetriesExhaustedException, and the issuer declines with a system error reason. It never hangs or fails silently.
+- **Scope:** the retried block only does database work. Messages go out after commit, because a rollback can't take back a message that's already been sent. Everything the operation reads is read inside the block, so each attempt decides using fresh data.
+- **Enforcement:** MANDATORY on post() only checks that a transaction exists, and says nothing about its isolation level. A caller using a plain @Transactional would run READ COMMITTED, and the race would come back silently. So every path that checks a balance asks Postgres for the isolation level and refuses unless it's SERIALIZABLE. I rejected making SERIALIZABLE the database default, because then every transaction everywhere would need retry logic.
+
+**Trade off**
+Every money transaction has to run SERIALIZABLE through the retry wrapper, and busy accounts will see repeated cancellations. Postgres also sometimes cancels transactions that wouldn't really have clashed. It likely tracks reads by page, so accounts whose rows share a page cancel each other, even with the indexes on ledger_posting(account_id) and (entry_id) being used (measured below). Transactions need to stay short, because long ones are more likely to be cancelled after doing their work. Later, the caller's timeout on the message bus has to be longer than the worst case retry time, otherwise the caller gives up and resends while the issuer is still retrying.
+
+**Safety**
+A retry after a 40001 is safe on its own, because nothing was committed. Idempotency covers a different case, where the first attempt did commit but the caller never heard back (a lost reply, or the connection dropping during commit). That's decision 8.
+
+**Why I knew this**
+In MARS, two requests tried to insert the same ticker row at once. The losing insert hit a unique constraint, the failure stayed in the session, and the retry crashed on it. I fixed it by moving the upsert into its own transaction, so a conflict only rolled back that insert. I should be ready to discuss the alternative fix too: INSERT ON CONFLICT, which avoids the exception entirely.
+
+**Proof (measured 15 Dec)**
+- Double spend: two threads forced to read the balance before either writes (a latch to start them together, a barrier after the read), each taking 150 from 200. In 100 of 100 runs, one capture posted and the other was refused after exactly 1 retry, leaving a balance of 50.
+- No protection: the same race at READ COMMITTED overspent in 20 of 20 runs, leaving minus 100.
+- Enforcement: post() inside a READ COMMITTED transaction is refused and writes nothing.
+- False cancellations: two different accounts at once needed a retry in 100 of 100 runs, with the index in use. Both still succeeded every time.
+- Retry rules: gives up after exactly 5 attempts, retries a deadlock (40P01) and then succeeds, never retries insufficient funds (called once), and refuses to run inside another transaction.
+
+---
+
+## 8. Idempotency (headline)
+The ledger half is built in milestone 1. Request keys come in milestone 2.
+
+**Problem**
+The same cause, like one capture, must never be posted twice, because a second entry would move the money twice. Duplicates come from retries, duplicate messages, or two requests arriving at once.
+
+**Options**
+1. Check in Java, then insert. Two requests can both check, both find nothing, and both insert.
+2. A unique constraint on (bank, cause_kind, cause_id), and catch the unique violation. The error kills the whole transaction, which is the same bug I hit in MARS.
+3. A unique constraint with INSERT ON CONFLICT DO NOTHING RETURNING id. There's no error. If no row comes back, it was already posted, so I return the existing ID.
+
+**Choice: option 3**
+The constraint catches the duplicate whatever code path wrote it, at any isolation level, and the transaction stays usable. I insert the entry before the balance check, so a retry of something already posted still succeeds even if the balance has dropped since.
+
+**Trade off**
+The duplicate path returns the existing ID without checking that the new entry matches the old one (see open questions). Under SERIALIZABLE, a duplicate arriving at the same moment comes back as a 40001 error, so this relies on the retry wrapper. It also only protects ledger entries. Holds aren't ledger entries, so a retried authorisation could still create a second hold until request keys exist in milestone 2.
+
+**Proof (measured 15 Dec)**
+- In a row: posting the same cause twice returns the same ID, and the balance isn't doubled. A retry of a posted capture still succeeds after the balance has dropped to 0 (LedgerServiceTest).
+- At once: two threads posting the same cause together, over 100 of 100 runs, produced one entry, both callers got the same ID, and every run went through the 40001 and retry path (LedgerConcurrencyTest).
+
+---
+
+## 9. Authorisation status as a state machine
+
+**Problem**
+Once a hold is approved, later messages try to change it: a capture, a release, a resend of either, or a capture that arrives late. If any message can set any status, the last write wins, and a late or repeated message can undo something money already depends on. For example, a delayed capture arriving after a release would charge Sam for an order he cancelled.
+
+**The states**
+A row is born APPROVED or DECLINED, decided once by the issuer. Only APPROVED can move, to CAPTURED, RELEASED or EXPIRED, and everything else is final. So the whole rule is: you can only change a hold that is still APPROVED. Picture in diagrams.md, section 3.
+
+**Partial capture**
+Options: a separate partly captured status, or CAPTURED with a captured_amount where the rest counts as released.
+I chose CAPTURED with a captured_amount. The status says where the hold is in its life, and the amounts say how much. Putting amounts into statuses breaks down quickly. The cost is that a hold can only be captured once, so split shipments (several captures against one hold) aren't supported, which is fine for the core. Plan: CHECK (captured_amount <= amount), so the database itself stops a capture bigger than its hold.
+
+**Options for stopping illegal moves**
+1. A Java check: read the status, then update if the move is allowed
+2. A trigger that raises an exception on any change to a row that's no longer APPROVED
+3. A conditional update: UPDATE ... WHERE id = ? AND status = 'APPROVED', written through the active_hold view from decision 5
+
+**Choice: the conditional update**
+The check and the change happen in one statement. An illegal move simply matches 0 rows, with no error, so the transaction stays healthy. That means I can record the refusal and, in milestone 2, store the response under the idempotency key, so a resend of the same request gets the stored answer straight away.
+
+A trigger reaches the same money outcome, but it refuses by raising an exception, which kills the whole transaction. Everything in it rolls back, including the idempotency key, so nothing about the refusal is stored and every resend runs the whole thing again. A Java check needs a separate read and write. SERIALIZABLE would still catch two requests racing, but that's two steps and a retry where one statement does the job.
+
+The main reason is consistent answers to resends. Performance is a small bonus.
+
+**Trade off**
+Every status change has to be written with the condition. If someone writes an update without it, the database won't stop them, so tests are the safety net. A trigger could be added later purely as a backstop for that kind of bug. The code also has to treat 0 rows as a normal answer and then work out why, by reading the row (expired, released or already captured).
+
+**Proof (planned)**
+- A capture after a release is refused, and the refusal is recorded.
+- Capturing twice: the second is refused and only one ledger entry exists.
+- A release after a capture is refused.
+- A capture and a release of the same hold at the same moment: exactly one wins.
+- A capture bigger than its hold is rejected by the database.
+- A partial capture of 35 on a hold of 60: status CAPTURED, captured_amount 35, and available balance goes up by 25.
+
+---
+
+## Open questions
+- **Corrections and cause uniqueness:** a wrong capture (CAPTURE, 7) can be reversed, but the correct capture can't reuse CAPTURE, 7 because each cause is posted once. The options are one adjustment entry for the difference, or a full reversal plus a correction cause. Not needed for the January core.
+- **New postings on old entries:** a later transaction can still add a balanced pair (+10 and minus 10) to an entry committed earlier. Append only blocks UPDATE and DELETE but still allows new lines. Options: a trigger that only allows postings in the same transaction as their entry, or rely on LedgerService always writing an entry and its postings together. Decide at the end of milestone 1, and mention it as a known gap in decision 3.
+- **Duplicate cause with different content:** post() returns the existing ID without checking the new entry matches (same total, same accounts), so a bug posting different money under the same cause would go unnoticed. Out of scope for the core; mention it as a known gap in decision 8.
+- **When I'd switch away from SERIALIZABLE** (from the 16 Dec mini mock): have an answer ready for when false cancellations cost too much, and what I'd move to, either locking the account row as the one entry point for every money path, or a cached balance on the account row updated under that lock.
+- **Why different accounts clash** (optional, after milestone 1): check the SIRead locks in pg_locks during a test transaction, or create lots of filler accounts between the two test accounts and rerun the test. Until then, I call the page explanation the likely cause.
+- **Reconciliation** (week of 4 Jan): checks that temporary accounts return to zero, both banks agree on what was paid, and every cause exists. The plan is to report problems and never fix money automatically. It'll probably earn its own decision then.
+
+---
 
 ## Defaults (not logged)
 Java 25, Maven, YAML config, Postgres 18 in Docker Compose, Flyway migrations, Testcontainers (real Postgres in tests, because the rules live in Postgres triggers), runs locally, AUD only, ledger_ table prefixes, lookup tables for fixed lists, bank codes and fictional bank names, environment variables for local credentials, JdbcClient for SQL.
