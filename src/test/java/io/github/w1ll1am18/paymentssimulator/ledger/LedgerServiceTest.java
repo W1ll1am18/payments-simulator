@@ -36,8 +36,8 @@ class LedgerServiceTest {
     @BeforeEach
     void setUp() {
         sam     = account(Bank.NAP,     "CUSTOMER", null,                 "Sam's account",      "LIABILITY", false);
-        cash    = account(Bank.NAP,     "INTERNAL", "CASH",               "Cash",               "ASSET",     true);
-        payable = account(Bank.NAP,     "INTERNAL", "PAYABLE_TO_NETWORK", "Payable to network", "LIABILITY", true);
+        cash    = account(Bank.NAP,     "INTERNAL", "TEST_CASH",               "Cash",               "ASSET",     true);
+        payable = account(Bank.NAP,     "INTERNAL", "TEST_PAYABLE", "Payable to network", "LIABILITY", true);
         beanCo  = account(Bank.EASTPAC, "MERCHANT", null,                 "Bean Co's account",  "LIABILITY", false);
     }
 
