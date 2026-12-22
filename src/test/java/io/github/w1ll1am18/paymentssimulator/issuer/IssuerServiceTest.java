@@ -2,6 +2,7 @@ package io.github.w1ll1am18.paymentssimulator.issuer;
 
 import io.github.w1ll1am18.paymentssimulator.PostgresTestConfig;
 import io.github.w1ll1am18.paymentssimulator.ledger.LedgerService;
+import io.github.w1ll1am18.paymentssimulator.ledger.SerializableTx;
 import io.github.w1ll1am18.paymentssimulator.ledger.enums.Bank;
 import io.github.w1ll1am18.paymentssimulator.ledger.enums.SystemAccount;
 import org.junit.jupiter.api.BeforeEach;
@@ -12,8 +13,9 @@ import org.springframework.context.annotation.Import;
 import org.springframework.jdbc.core.simple.JdbcClient;
 
 import java.math.BigDecimal;
+import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.*;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -22,12 +24,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 @Import(PostgresTestConfig.class)
 class IssuerServiceTest {
 
-    @Autowired
-    IssuerService issuerService;
-    @Autowired
-    LedgerService ledgerService;
-    @Autowired
-    JdbcClient jdbc;
+    @Autowired IssuerService issuerService;
+    @Autowired LedgerService ledgerService;
+    @Autowired JdbcClient jdbc;
+    @Autowired SerializableTx tx;
 
     long sam, cash;
 
@@ -159,7 +159,67 @@ class IssuerServiceTest {
         assertThat(authorisationCount()).isEqualTo(rowsBefore);   // nothing saved
     }
 
+    @Test
+    void concurrentAuthorisationsOnlyOneApproved() throws Exception {
+        int runs = 100;
+        int runsThatClashed = 0;
+
+        for (int run = 1; run <= runs; run++) {
+            // fresh account every run, so runs can't affect each other
+            long account = account(Bank.NAP, "CUSTOMER", null, "Sam " + run, "LIABILITY", false);
+            issuerService.deposit(account, new BigDecimal("300.00"));
+            String card = newCard(account);
+            insertHold(cardIdOf(card), account, "100.00", AuthorisationStatus.APPROVED, "now() + interval '7 days'");
+
+            long before = tx.retryCount();
+            List<Object> results = race(
+                    () -> issuerService.authorise(card, new BigDecimal("150.00"), "Bean Co"),
+                    () -> issuerService.authorise(card, new BigDecimal("150.00"), "Bean Co"));
+            if (tx.retryCount() > before) {
+                runsThatClashed++;
+            }
+
+            assertThat(results).as("run %d: one approved", run)
+                    .filteredOn(r -> r instanceof AuthorisationResult a && a.status() == AuthorisationStatus.APPROVED)
+                    .hasSize(1);
+            assertThat(results).as("run %d: one declined", run)
+                    .filteredOn(r -> r instanceof AuthorisationResult a
+                            && a.status() == AuthorisationStatus.DECLINED
+                            && "INSUFFICIENT_FUNDS".equals(a.declineReason()))
+                    .hasSize(1);
+            assertThat(heldFor(account)).as("run %d", run).isEqualByComparingTo("250.00");
+            assertThat(ledgerService.balance(account)).as("run %d", run).isEqualByComparingTo("300.00");
+        }
+
+        System.out.println("Issuer double spend: " + runsThatClashed + " of " + runs + " runs needed a retry");
+    }
+
     // ---------- helpers ----------
+
+    /** Starts both operations at the same moment on two threads. Returns each result, or the exception it threw. */
+    private static List<Object> race(Callable<Object> a, Callable<Object> b) throws Exception {
+        CountDownLatch go = new CountDownLatch(1);
+        try (ExecutorService pool = Executors.newFixedThreadPool(2)) {
+            Future<Object> fa = pool.submit(() -> {
+                go.await();
+                return outcome(a);
+            });
+            Future<Object> fb = pool.submit(() -> {
+                go.await();
+                return outcome(b);
+            });
+            go.countDown();
+            return List.of(fa.get(30, TimeUnit.SECONDS), fb.get(30, TimeUnit.SECONDS));
+        }
+    }
+
+    private static Object outcome(Callable<Object> work) {
+        try {
+            return work.call();
+        } catch (Exception e) {
+            return e;
+        }
+    }
 
     /**
      * Inserts a hold row directly, to set up a scenario without capture or release code.
