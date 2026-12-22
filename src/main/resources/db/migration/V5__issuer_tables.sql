@@ -52,7 +52,7 @@ CREATE TABLE issuer_deposit (
 
 ------------------------------ AUTHORISATIONS (an approved one is a hold)
 
--- Its id is also the ledger cause (CAPTURE, id): a hold is captured once, so the id is unique per capture.
+-- Its id is also the ledger cause (CAPTURE, id): a hold is captured once, so the id is unique per capture. The Hold itself
 CREATE TABLE issuer_authorisation (
     id                BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     card_id           BIGINT NOT NULL,
