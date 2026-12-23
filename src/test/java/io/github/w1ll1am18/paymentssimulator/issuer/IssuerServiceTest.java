@@ -194,6 +194,102 @@ class IssuerServiceTest {
         System.out.println("Issuer double spend: " + runsThatClashed + " of " + runs + " runs needed a retry");
     }
 
+    // ---------- capture ----------
+
+    @Test
+    void fullCaptureMovesTheMoney() {
+        long payable = ledgerService.findInternalAccount(Bank.NAP, SystemAccount.PAYABLE_TO_NETWORK);
+        issuerService.deposit(sam, new BigDecimal("200.00"));
+        long authId = issuerService.authorise(newCard(sam), new BigDecimal("50.00"), "Bean Co").id();
+
+        //check the change because tests COMMIT
+        BigDecimal payableBefore = ledgerService.balance(payable);
+        BigDecimal cashBefore = ledgerService.balance(cash);
+
+        CaptureResult result = issuerService.capture(authId, new BigDecimal("50.00"));
+
+        assertThat(result.status()).isEqualTo(CaptureStatus.SUCCESS);
+        assertThat(ledgerService.balance(sam)).isEqualByComparingTo("150");
+        assertThat(heldFor(sam)).isEqualByComparingTo("0");
+        assertThat(ledgerService.balance(payable).subtract(payableBefore)).isEqualByComparingTo("50");
+        assertThat(ledgerService.balance(cash)).isEqualByComparingTo(cashBefore);
+    }
+
+    @Test
+    void partialCapture() {
+        long payable = ledgerService.findInternalAccount(Bank.NAP, SystemAccount.PAYABLE_TO_NETWORK);
+        issuerService.deposit(sam, new BigDecimal("200.00"));
+        long authId = issuerService.authorise(newCard(sam), new BigDecimal("60.00"), "Bean Co").id();
+
+        //check the change
+        BigDecimal payableBefore = ledgerService.balance(payable);
+        BigDecimal cashBefore = ledgerService.balance(cash);
+
+        CaptureResult result = issuerService.capture(authId, new BigDecimal("35.00"));
+
+        assertThat(result.status()).isEqualTo(CaptureStatus.SUCCESS);
+        assertThat(ledgerService.balance(sam)).isEqualByComparingTo("165");
+        assertThat(heldFor(sam)).isEqualByComparingTo("0");
+        assertThat(ledgerService.balance(payable).subtract(payableBefore)).isEqualByComparingTo("35");
+        assertThat(ledgerService.balance(cash)).isEqualByComparingTo(cashBefore);
+    }
+
+    @Test
+    void alreadyCaptured() {
+        long payable = ledgerService.findInternalAccount(Bank.NAP, SystemAccount.PAYABLE_TO_NETWORK);
+        issuerService.deposit(sam, new BigDecimal("200.00"));
+        long authId = issuerService.authorise(newCard(sam), new BigDecimal("50.00"), "Bean Co").id();
+
+        //check the change
+        BigDecimal payableBefore = ledgerService.balance(payable);
+        BigDecimal cashBefore = ledgerService.balance(cash);
+
+        CaptureResult attempt1 = issuerService.capture(authId, new BigDecimal("50.00"));
+        CaptureResult attempt2= issuerService.capture(authId, new BigDecimal("50.00"));
+
+        assertThat(attempt1.status()).isEqualTo(CaptureStatus.SUCCESS);
+        assertThat(attempt2.status()).isEqualTo(CaptureStatus.ALREADY_CAPTURED);
+        assertThat(ledgerService.balance(sam)).isEqualByComparingTo("150");
+        assertThat(heldFor(sam)).isEqualByComparingTo("0");
+        assertThat(ledgerService.balance(payable).subtract(payableBefore)).isEqualByComparingTo("50");
+        assertThat(ledgerService.balance(cash)).isEqualByComparingTo(cashBefore);
+    }
+
+    @Test
+    void tooMuch() {
+        issuerService.deposit(sam, new BigDecimal("200.00"));
+        long authId = issuerService.authorise(newCard(sam), new BigDecimal("50.00"), "Bean Co").id();
+        assertCaptureRefused(authId, "60.00", CaptureStatus.EXCEEDS_HOLD);
+    }
+
+    @Test
+    void alreadyReleased() {
+        issuerService.deposit(sam, new BigDecimal("200.00"));
+        long authId = insertHold(cardIdOf(newCard(sam)), sam, "50.00", AuthorisationStatus.RELEASED, "now() + interval '1 day'");
+        assertCaptureRefused(authId, "50.00", CaptureStatus.ALREADY_RELEASED);
+    }
+
+    @Test
+    void alreadyExpired() {
+        issuerService.deposit(sam, new BigDecimal("200.00"));
+        String card = newCard(sam);
+        long authId = insertHold(cardIdOf(card), sam, "50.00", AuthorisationStatus.APPROVED, "now() - interval '1 day'");
+        assertCaptureRefused(authId, "50.00", CaptureStatus.HOLD_EXPIRED);
+    }
+
+    @Test
+    void alreadyDeclined() {
+        issuerService.deposit(sam, new BigDecimal("200.00"));
+        long authId = issuerService.authorise(newCard(sam), new BigDecimal("500.00"), "Bean Co").id();
+        assertCaptureRefused(authId, "50.00", CaptureStatus.NOT_APPROVED);
+    }
+
+    @Test
+    void unknownHoldState() {
+        issuerService.deposit(sam, new BigDecimal("200.00"));
+        assertCaptureRefused(-1, "50.00", CaptureStatus.NOT_FOUND);
+    }
+
     // ---------- helpers ----------
 
     /** Starts both operations at the same moment on two threads. Returns each result, or the exception it threw. */
@@ -221,18 +317,36 @@ class IssuerServiceTest {
         }
     }
 
+    /** Tries a capture that must be refused, and checks that no money or hold changed. */
+    private void assertCaptureRefused(long authId, String amount, CaptureStatus reason) {
+        long payable = ledgerService.findInternalAccount(Bank.NAP, SystemAccount.PAYABLE_TO_NETWORK);
+        BigDecimal samBefore = ledgerService.balance(sam);
+        BigDecimal heldBefore = heldFor(sam);
+        BigDecimal payableBefore = ledgerService.balance(payable);
+        BigDecimal cashBefore = ledgerService.balance(cash);
+
+        assertThat(issuerService.capture(authId, new BigDecimal(amount)).status()).isEqualTo(reason);
+
+        assertThat(ledgerService.balance(sam)).isEqualByComparingTo(samBefore);
+        assertThat(heldFor(sam)).isEqualByComparingTo(heldBefore);
+        assertThat(ledgerService.balance(payable)).isEqualByComparingTo(payableBefore);
+        assertThat(ledgerService.balance(cash)).isEqualByComparingTo(cashBefore);
+    }
+
     /**
      * Inserts a hold row directly, to set up a scenario without capture or release code.
      * expiresAtSql is SQL text, such as "now() + interval '1 day'" or "now() - interval '1 day'".
      */
-    private void insertHold(long cardId, long accountId, String amount,
+    private long insertHold(long cardId, long accountId, String amount,
                             AuthorisationStatus status, String expiresAtSql) {
-        jdbc.sql("""
+        return jdbc.sql("""
             INSERT INTO issuer_authorisation
                 (card_id, ledger_account_id, amount, currency, merchant, status, expires_at)
-            VALUES (?, ?, ?, 'AUD', 'Test setup', ?, %s)""".formatted(expiresAtSql))
+            VALUES (?, ?, ?, 'AUD', 'Test setup', ?, %s)
+            RETURNING id""".formatted(expiresAtSql))
                 .params(cardId, accountId, new BigDecimal(amount), status.name())
-                .update();
+                .query(Long.class)
+                .single();
     }
 
     private long cardIdOf(String cardNumber) {

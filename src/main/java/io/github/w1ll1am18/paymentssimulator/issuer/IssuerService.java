@@ -4,10 +4,12 @@ import io.github.w1ll1am18.paymentssimulator.Amounts;
 import io.github.w1ll1am18.paymentssimulator.ledger.LedgerService;
 import io.github.w1ll1am18.paymentssimulator.ledger.SerializableTx;
 import io.github.w1ll1am18.paymentssimulator.ledger.enums.Bank;
+import io.github.w1ll1am18.paymentssimulator.ledger.enums.CauseKind;
 import io.github.w1ll1am18.paymentssimulator.ledger.enums.SystemAccount;
 import io.github.w1ll1am18.paymentssimulator.ledger.records.Cause;
 import io.github.w1ll1am18.paymentssimulator.ledger.records.Entry;
 import io.github.w1ll1am18.paymentssimulator.ledger.records.Posting;
+import org.jspecify.annotations.NonNull;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
 
@@ -28,6 +30,7 @@ public class IssuerService {
     private static final int HOLD_WINDOW_DAYS = 7; // hold window; becomes a setting later
 
     record CardAccount(long cardId, long accountId) {}
+    record HoldState(AuthorisationStatus status, boolean pastDeadline) {}
 
     public IssuerService(JdbcClient jdbc, SerializableTx tx, LedgerService ledger) {
         this.jdbc = jdbc;
@@ -110,5 +113,70 @@ public class IssuerService {
 
             return new AuthorisationResult(authId, AuthorisationStatus.APPROVED, null);
         });
+    }
+
+    public CaptureResult capture(long authorisationId, BigDecimal amount) {
+        //Validate amount
+        Amounts.requireValid(amount, "capture");
+
+        //In tx.run
+        return tx.run("capture", () -> {
+            Optional<Long> accountId = captureIfActive(authorisationId, amount);
+
+            if (accountId.isEmpty()) {
+                return refusal(authorisationId);
+            }
+
+            long payable = ledgerService.findInternalAccount(ISSUER_BANK, SystemAccount.PAYABLE_TO_NETWORK);
+            ledgerService.post(entry(Cause.capture(authorisationId), accountId.get(), payable, amount));
+            return new CaptureResult(authorisationId, CaptureStatus.SUCCESS);
+        });
+    }
+
+    private @NonNull Optional<HoldState> getHoldState(long authorisationId) {
+        return jdbc.sql("""
+            SELECT status, expires_at <= now() AS past_deadline
+            FROM issuer_authorisation WHERE id = ?""")
+            .param(authorisationId)
+            .query((rs, row) -> new HoldState(
+            AuthorisationStatus.valueOf(rs.getString("status")),
+            rs.getBoolean("past_deadline")))
+            .optional();
+    }
+
+    private @NonNull Optional<Long> captureIfActive(long authorisationId, BigDecimal amount) {
+        return jdbc.sql("""
+                UPDATE issuer_active_hold
+                SET status = 'CAPTURED', captured_amount = ?
+                WHERE id = ? AND amount >= ?
+                RETURNING ledger_account_id""")
+        .params(amount, authorisationId, amount)
+        .query(Long.class)
+        .optional();
+    }
+
+    private Entry entry(Cause cause, long debitAccount, long creditAccount, BigDecimal amount) {
+        return new Entry(Bank.NAP, cause, "AUD",
+                List.of(new Posting(debitAccount, amount), new Posting(creditAccount, amount.negate())),
+                null);
+    }
+
+    private CaptureResult refusal(long authorisationId) {
+        Optional<HoldState> found = getHoldState(authorisationId);
+        if (found.isEmpty()) {
+            return new CaptureResult(authorisationId, CaptureStatus.NOT_FOUND);
+        }
+
+        HoldState hold = found.get();
+        CaptureStatus reason = switch (hold.status()) {
+            case CAPTURED -> CaptureStatus.ALREADY_CAPTURED;
+            case RELEASED -> CaptureStatus.ALREADY_RELEASED;
+            case DECLINED -> CaptureStatus.NOT_APPROVED;
+            case EXPIRED  -> CaptureStatus.HOLD_EXPIRED;
+            case APPROVED -> hold.pastDeadline()
+                    ? CaptureStatus.HOLD_EXPIRED
+                    : CaptureStatus.EXCEEDS_HOLD;
+        };
+        return new CaptureResult(authorisationId, reason);
     }
 }
