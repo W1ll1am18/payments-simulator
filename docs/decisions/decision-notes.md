@@ -10,11 +10,11 @@ Rough notes I write while building. At the end of each milestone I polish them i
 | 2 | How money is stored | Rough note done; V3 migration done |
 | 3 | Audit trail | Rough note done |
 | 4 | Where rules are enforced | Rough note done |
-| 5 | Holds outside the ledger | Rough note done; built (V5, authorise); issuer proof measured 22 Dec |
+| 5 | Holds outside the ledger | Rough note done; built (V5, authorise, capture); proof measured 22 and 24 Dec |
 | 6 | Concurrency control for balance checks (headline) | Rough note done; built; proof measured; mini mock done 16 Dec |
 | 7 | Architecture: modular monolith and in process message bus | To write |
 | 8 | Idempotency (headline) | Ledger half done and measured; request keys in milestone 2 |
-| 9 | Authorisation status as a state machine | Rough note done 17 Dec; capture and release still to build |
+| 9 | Authorisation status as a state machine | Rough note done 17 Dec; capture built and tested 24 Dec; release still to build |
 | 10 | Timeouts, retries and reversals | Milestone 2 |
 
 ---
@@ -55,7 +55,7 @@ Money has to be exact. Fractions of a cent should never appear or disappear beca
 AUD has 2 decimal places, and this saves converting by 100 everywhere. The catch is that Postgres silently rounds extra decimals on insert, so Java rejects any amount with more than 2 decimal places (setScale with UNNECESSARY) before it gets there. HALF_EVEN rounding is only used when calculating fees.
 
 **Trade off**
-The database can't catch extra decimals by itself, so this relies on every write going through LedgerService, and through Amounts.requireValid for deposits and authorisations.
+The database can't catch extra decimals by itself, so this relies on every write going through LedgerService, and through Amounts.requireValid for deposits, authorisations and captures.
 
 **Proof**
 - databaseRoundsExtraDecimals shows Postgres turning 50.005 into 50.01 without complaining.
@@ -103,7 +103,7 @@ The database is the last line of defence. It still holds if data comes in throug
 The real decline happens in the issuer at authorisation, against available balance (posted minus active holds). It's saved as a declined authorisation and commits normally. The ledger's own balance check is a safety net that only sees the posted balance. If it ever fires, something upstream is broken (like a capture bigger than its hold), so the whole transaction rolls back. The issuer never catches that exception to turn it into a decline.
 
 **Trade off**
-Rules are written twice and can drift apart. Someone reading only the Java won't see the trigger logic. Changing a rule needs a migration. Every posting insert also runs extra lookups and a sum at commit, which is fine at simulator scale.
+Rules are written twice and can drift apart. Someone reading only the Java won't see the trigger logic. Changing a rule needs a migration. Every posting insert also runs extra lookups and a sum at commit, which is fine at simulator scale. The rules also can't tell if money went to the wrong account: my first capture credited cash when it should have credited payable to network, the entry still summed to zero, and the database accepted it. Only a test that checks each account catches that.
 
 **Proof**
 - 18 schema tests insert bad data with raw SQL, skipping Java completely, and the database rejects every one.
@@ -138,23 +138,23 @@ I chose both, with each doing a different job. The time check is what decides th
 **One definition of an active hold (built: issuer_active_hold in V5)**
 The time rule needs to live in one place so no query forgets it. It's a view, defined as status = 'APPROVED' AND expires_at > now(). A view is just a saved query: it stores nothing and runs fresh every time it's read, so it's always current. The deadline is set by the database clock (now() plus the window), the same clock the view compares against.
 
-Every money query reads from the view. Capture and release will also update through it, for example UPDATE issuer_active_hold SET status = 'CAPTURED' WHERE id = ?. Postgres adds the view's filter to the update, so an expired, released or already captured hold matches 0 rows, and 0 rows means refuse.
+Every money query reads from the view. Capture updates through it too, and release will do the same, for example UPDATE issuer_active_hold SET status = 'CAPTURED' WHERE id = ?. Postgres adds the view's filter to the update, so an expired, released or already captured hold matches 0 rows, and 0 rows means refuse.
 
 The view only protects queries that use it. A query that goes to the table directly skips the rule, so the expiry tests are the real safety net. The alternative is a single Java method that holds the condition. It has the same limit and only covers Java code, while the view also covers manual SQL and other modules. A materialised view is the wrong tool here, because it stores its results and goes stale, the same problem as the job on its own. If someone asks what stops people bypassing the view: a database user with no direct access to the table, which is overkill for this project.
 
 **Trade off**
 Available balance now comes from two tables in two modules, ledger postings and issuer holds, so the database triggers can't protect it. That rule lives only in the issuer, and the check has to read both tables in one SERIALIZABLE transaction, which is exactly why I chose SERIALIZABLE in decision 6. A capture also has to mark the hold captured and post the ledger entry in the same transaction. If only one happens, the money is either counted twice (still held and also posted) or not at all. Until the tidy up job exists, the status column on its own can be misleading, showing APPROVED on a hold that has already expired. A tap with an unknown card saves nothing, because there's no card for the row to point to, so the issuer keeps no record of those attempts.
 
-**Proof (measured 22 Dec, IssuerServiceTest)**
+**Proof: holds (measured 22 Dec, IssuerServiceTest)**
 - Issuer double spend: posted 300, an active hold of 100, and two holds of 150 raced at once with no barrier. In 100 of 100 runs exactly one was approved and the other declined for insufficient funds, holds ended at 250 and the posted balance stayed 300. 99 of the 100 runs needed a retry, so the race really happened almost every time.
 - Approved within available: the row is APPROVED with a deadline about 7 days away, nothing moves in the ledger, and the amount shows as held.
 - Released and expired holds don't count: posted 300, active holds of 100 and 50, a RELEASED hold of 40 and an APPROVED hold past its deadline of 80. A tap of 160 is declined and a tap of 150 is approved. Each excluded row is excluded by exactly one rule, so the status check and the time check are each proven.
 - Unknown card: declined with CARD_NOT_FOUND and no row saved.
 
-**Proof (planned, with capture and release)**
-- A full capture leaves available balance unchanged, because the hold drops out as the posting comes in. If it moves, something is being counted twice.
-- A partial capture releases the rest of the hold.
-- A capture against a hold past its deadline is refused.
+**Proof: capture (24 Dec, IssuerServiceTest)**
+- Full capture: posted 200, hold 50, capture 50. Posted drops to 150 and held drops to 0, so available stays at 150 before and after. Payable to network goes up by 50 and cash doesn't move, because NAP owes the money but hasn't paid it yet.
+- Partial capture: posted 200, hold 60, capture 35. Posted is 165 and held is 0, so the uncaptured 25 frees up in the same transaction with no extra step.
+- A capture against a hold past its deadline is refused with HOLD_EXPIRED, even though its status still says APPROVED.
 
 ---
 
@@ -241,7 +241,7 @@ A row is born APPROVED or DECLINED, decided once by the issuer. Only APPROVED ca
 
 **Partial capture**
 Options: a separate partly captured status, or CAPTURED with a captured_amount where the rest counts as released.
-I chose CAPTURED with a captured_amount. The status says where the hold is in its life, and the amounts say how much. Putting amounts into statuses breaks down quickly. The cost is that a hold can only be captured once, so split shipments (several captures against one hold) aren't supported, which is fine for the core. CHECK (captured_amount <= amount) in V5 makes the database itself stop a capture bigger than its hold.
+I chose CAPTURED with a captured_amount. The status says where the hold is in its life, and the amounts say how much. Putting amounts into statuses breaks down quickly. The cost is that a hold can only be captured once, so split shipments (several captures against one hold) aren't supported, which is fine for the core.
 
 **Options for stopping illegal moves**
 1. A Java check: read the status, then update if the move is allowed
@@ -249,22 +249,36 @@ I chose CAPTURED with a captured_amount. The status says where the hold is in it
 3. A conditional update: UPDATE ... WHERE id = ? AND status = 'APPROVED', written through the active hold view from decision 5
 
 **Choice: the conditional update**
-The check and the change happen in one statement. An illegal move simply matches 0 rows, with no error, so the transaction stays healthy. That means I can record the refusal and, in milestone 2, store the response under the idempotency key, so a resend of the same request gets the stored answer straight away.
+The check and the change happen in one statement. An illegal move simply matches 0 rows, with no error, so the transaction stays healthy. That means I can return a clear refusal and, in milestone 2, store that response under the idempotency key, so a resend of the same request gets the stored answer straight away.
 
 A trigger reaches the same money outcome, but it refuses by raising an exception, which kills the whole transaction. Everything in it rolls back, including the idempotency key, so nothing about the refusal is stored and every resend runs the whole thing again. A Java check needs a separate read and write. SERIALIZABLE would still catch two requests racing, but that's two steps and a retry where one statement does the job.
 
 The main reason is consistent answers to resends. Performance is a small bonus.
 
-**Trade off**
-Every status change has to be written with the condition. If someone writes an update without it, the database won't stop them, so tests are the safety net. A trigger could be added later purely as a backstop for that kind of bug. The code also has to treat 0 rows as a normal answer and then work out why, by reading the row (expired, released or already captured).
+**A capture bigger than its hold**
+The same update handles this with one more condition, amount >= the captured amount, so it's also just 0 rows. CHECK (captured_amount <= amount) in V5 stays as the backstop, because it refuses with an exception.
 
-**Proof (planned)**
-- A capture after a release is refused, and the refusal is recorded.
-- Capturing twice: the second is refused and only one ledger entry exists.
+**What a refusal is**
+It's only the answer sent back to the merchant. Nothing is posted and the hold isn't changed. There are two separate lists: AuthorisationStatus is the state of the hold, and CaptureStatus is what I tell the merchant. When the update matches 0 rows, the code reads the row and translates one into the other. The reason matters: ALREADY_RELEASED means no money moved, while ALREADY_CAPTURED means it did, so a merchant should never treat that one as a failed payment. Refusals aren't stored anywhere until idempotency keys exist in milestone 2.
+
+**Trade off**
+Every status change has to be written with the condition. If someone writes an update without it, the database won't stop them, so tests are the safety net. A trigger could be added later purely as a backstop for that kind of bug. The code also has to treat 0 rows as a normal answer and then work out why, by reading the row.
+
+**Proof: capture (24 Dec, IssuerServiceTest)**
+In every refusal below, Sam's balance, payable to network and cash are unchanged by the refused capture.
+
+| Capture attempt | Answer |
+|---|---|
+| Same capture sent twice, one after the other | SUCCESS, then ALREADY_CAPTURED. Sam is charged 50 once |
+| 60 on a hold of 50 | EXCEEDS_HOLD. The hold stays active, and capturing 50 afterwards succeeds |
+| On a released hold | ALREADY_RELEASED |
+| On an APPROVED hold past its deadline | HOLD_EXPIRED |
+| On a declined authorisation | NOT_APPROVED |
+| On an id that doesn't exist | NOT_FOUND |
+
+**Proof (planned, with release)**
 - A release after a capture is refused.
 - A capture and a release of the same hold at the same moment: exactly one wins.
-- A capture bigger than its hold is rejected by the database (already shown against V5 directly).
-- A partial capture of 35 on a hold of 60: status CAPTURED, captured_amount 35, and available balance goes up by 25.
 
 ---
 
