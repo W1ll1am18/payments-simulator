@@ -16,6 +16,7 @@ import java.math.BigDecimal;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.*;
+import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -206,9 +207,9 @@ class IssuerServiceTest {
         BigDecimal payableBefore = ledgerService.balance(payable);
         BigDecimal cashBefore = ledgerService.balance(cash);
 
-        CaptureResult result = issuerService.capture(authId, new BigDecimal("50.00"));
+        HoldResult result = issuerService.capture(authId, new BigDecimal("50.00"));
 
-        assertThat(result.status()).isEqualTo(CaptureStatus.SUCCESS);
+        assertThat(result.status()).isEqualTo(HoldOutcome.SUCCESS);
         assertThat(ledgerService.balance(sam)).isEqualByComparingTo("150");
         assertThat(heldFor(sam)).isEqualByComparingTo("0");
         assertThat(ledgerService.balance(payable).subtract(payableBefore)).isEqualByComparingTo("50");
@@ -225,9 +226,9 @@ class IssuerServiceTest {
         BigDecimal payableBefore = ledgerService.balance(payable);
         BigDecimal cashBefore = ledgerService.balance(cash);
 
-        CaptureResult result = issuerService.capture(authId, new BigDecimal("35.00"));
+        HoldResult result = issuerService.capture(authId, new BigDecimal("35.00"));
 
-        assertThat(result.status()).isEqualTo(CaptureStatus.SUCCESS);
+        assertThat(result.status()).isEqualTo(HoldOutcome.SUCCESS);
         assertThat(ledgerService.balance(sam)).isEqualByComparingTo("165");
         assertThat(heldFor(sam)).isEqualByComparingTo("0");
         assertThat(ledgerService.balance(payable).subtract(payableBefore)).isEqualByComparingTo("35");
@@ -244,11 +245,11 @@ class IssuerServiceTest {
         BigDecimal payableBefore = ledgerService.balance(payable);
         BigDecimal cashBefore = ledgerService.balance(cash);
 
-        CaptureResult attempt1 = issuerService.capture(authId, new BigDecimal("50.00"));
-        CaptureResult attempt2= issuerService.capture(authId, new BigDecimal("50.00"));
+        HoldResult attempt1 = issuerService.capture(authId, new BigDecimal("50.00"));
+        HoldResult attempt2 = issuerService.capture(authId, new BigDecimal("50.00"));
 
-        assertThat(attempt1.status()).isEqualTo(CaptureStatus.SUCCESS);
-        assertThat(attempt2.status()).isEqualTo(CaptureStatus.ALREADY_CAPTURED);
+        assertThat(attempt1.status()).isEqualTo(HoldOutcome.SUCCESS);
+        assertThat(attempt2.status()).isEqualTo(HoldOutcome.ALREADY_CAPTURED);
         assertThat(ledgerService.balance(sam)).isEqualByComparingTo("150");
         assertThat(heldFor(sam)).isEqualByComparingTo("0");
         assertThat(ledgerService.balance(payable).subtract(payableBefore)).isEqualByComparingTo("50");
@@ -259,14 +260,14 @@ class IssuerServiceTest {
     void tooMuch() {
         issuerService.deposit(sam, new BigDecimal("200.00"));
         long authId = issuerService.authorise(newCard(sam), new BigDecimal("50.00"), "Bean Co").id();
-        assertCaptureRefused(authId, "60.00", CaptureStatus.EXCEEDS_HOLD);
+        assertCaptureRefused(authId, "60.00", HoldOutcome.EXCEEDS_HOLD);
     }
 
     @Test
     void alreadyReleased() {
         issuerService.deposit(sam, new BigDecimal("200.00"));
         long authId = insertHold(cardIdOf(newCard(sam)), sam, "50.00", AuthorisationStatus.RELEASED, "now() + interval '1 day'");
-        assertCaptureRefused(authId, "50.00", CaptureStatus.ALREADY_RELEASED);
+        assertCaptureRefused(authId, "50.00", HoldOutcome.ALREADY_RELEASED);
     }
 
     @Test
@@ -274,21 +275,102 @@ class IssuerServiceTest {
         issuerService.deposit(sam, new BigDecimal("200.00"));
         String card = newCard(sam);
         long authId = insertHold(cardIdOf(card), sam, "50.00", AuthorisationStatus.APPROVED, "now() - interval '1 day'");
-        assertCaptureRefused(authId, "50.00", CaptureStatus.HOLD_EXPIRED);
+        assertCaptureRefused(authId, "50.00", HoldOutcome.HOLD_EXPIRED);
     }
 
     @Test
     void alreadyDeclined() {
         issuerService.deposit(sam, new BigDecimal("200.00"));
         long authId = issuerService.authorise(newCard(sam), new BigDecimal("500.00"), "Bean Co").id();
-        assertCaptureRefused(authId, "50.00", CaptureStatus.NOT_APPROVED);
+        assertCaptureRefused(authId, "50.00", HoldOutcome.NOT_APPROVED);
     }
 
     @Test
     void unknownHoldState() {
         issuerService.deposit(sam, new BigDecimal("200.00"));
-        assertCaptureRefused(-1, "50.00", CaptureStatus.NOT_FOUND);
+        assertCaptureRefused(-1, "50.00", HoldOutcome.NOT_FOUND);
     }
+
+    // ---------- release ----------
+
+    @Test
+    void releaseHold() {
+        issuerService.deposit(sam, new BigDecimal("200.00"));
+        long payable = ledgerService.findInternalAccount(Bank.NAP, SystemAccount.PAYABLE_TO_NETWORK);
+        long authId = issuerService.authorise(newCard(sam), new BigDecimal("50.00"), "Bean Co").id();
+
+        //check the change because tests COMMIT
+        BigDecimal payableBefore = ledgerService.balance(payable);
+        BigDecimal cashBefore = ledgerService.balance(cash);
+
+        HoldResult result = issuerService.release(authId);
+
+        assertThat(result.status()).isEqualTo(HoldOutcome.SUCCESS);
+        assertThat(ledgerService.balance(sam)).isEqualByComparingTo("200");
+        assertThat(heldFor(sam)).isEqualByComparingTo("0");
+        assertThat(ledgerService.balance(payable).subtract(payableBefore)).isEqualByComparingTo("0");
+        assertThat(ledgerService.balance(cash)).isEqualByComparingTo(cashBefore);
+    }
+
+    @Test
+    void releaseAfterCapture() {
+        long authId = depositAndHold("200.00", "50.00");
+        issuerService.capture(authId, new BigDecimal("50.00"));
+
+        assertRefused(() -> issuerService.release(authId), HoldOutcome.ALREADY_CAPTURED);
+        assertThat(ledgerService.balance(sam)).isEqualByComparingTo("150");   // the charge still stands
+    }
+
+    @Test
+    void doubleRelease() {
+        long authId = depositAndHold("200.00", "50.00");
+        issuerService.release(authId);
+
+        assertRefused(() -> issuerService.release(authId), HoldOutcome.ALREADY_RELEASED);
+    }
+
+    @Test
+    void captureAgainstRelease_exactlyOneWins() throws Exception {
+        int runs = 100;
+        int captureWins = 0;
+        int runsThatClashed = 0;
+
+        for (int run = 1; run <= runs; run++) {
+            long account = account(Bank.NAP, "CUSTOMER", null, "Sam " + run, "LIABILITY", false);
+            issuerService.deposit(account, new BigDecimal("200.00"));
+            long authId = issuerService.authorise(newCard(account), new BigDecimal("50.00"), "Bean Co").id();
+
+            long before = tx.retryCount();
+            List<Object> results = race(
+                    () -> issuerService.capture(authId, new BigDecimal("50.00")),
+                    () -> issuerService.release(authId));
+            if (tx.retryCount() > before) runsThatClashed++;
+
+            HoldResult capture = (HoldResult) results.get(0);
+            HoldResult release = (HoldResult) results.get(1);
+
+            if (capture.status() == HoldOutcome.SUCCESS) {
+                captureWins++;
+                // If CAPTURE wins then RELEASE must say ALREADY_CAPTURED
+                // The accounts balance will be 150. Held 0
+                assertThat(release.status()).as("run %d", run).isEqualTo(HoldOutcome.ALREADY_CAPTURED);
+                assertThat(ledgerService.balance(account)).isEqualByComparingTo("150");
+            } else {
+                // If RELEASE wins then CAPTURE must say ALREADY_RELEASED
+                // RELEASE should return success
+                // The accounts balance will be 200. Held 0
+                assertThat(capture.status()).as("run %d", run).isEqualTo(HoldOutcome.ALREADY_RELEASED);
+                assertThat(release.status()).as("run %d", run).isEqualTo(HoldOutcome.SUCCESS);
+                assertThat(ledgerService.balance(account)).isEqualByComparingTo("200");
+            }
+            // Held should be 0. It was either captured (moved) or released (freed).
+            assertThat(heldFor(account)).isEqualByComparingTo("0");
+        }
+
+        System.out.println("Capture vs release: capture won " + captureWins + " of " + runs
+                + ", " + runsThatClashed + " runs needed a retry");
+    }
+
 
     // ---------- helpers ----------
 
@@ -317,8 +399,30 @@ class IssuerServiceTest {
         }
     }
 
+    /** Runs an action that must be refused, and checks that no money or hold changed. */
+    private void assertRefused(Supplier<HoldResult> action, HoldOutcome reason) {
+        long payable = ledgerService.findInternalAccount(Bank.NAP, SystemAccount.PAYABLE_TO_NETWORK);
+        BigDecimal samBefore = ledgerService.balance(sam);
+        BigDecimal heldBefore = heldFor(sam);
+        BigDecimal payableBefore = ledgerService.balance(payable);
+        BigDecimal cashBefore = ledgerService.balance(cash);
+
+        assertThat(action.get().status()).isEqualTo(reason);
+
+        assertThat(ledgerService.balance(sam)).isEqualByComparingTo(samBefore);
+        assertThat(heldFor(sam)).isEqualByComparingTo(heldBefore);
+        assertThat(ledgerService.balance(payable)).isEqualByComparingTo(payableBefore);
+        assertThat(ledgerService.balance(cash)).isEqualByComparingTo(cashBefore);
+    }
+
+    /** Deposits money for Sam and places a hold. Returns the authorisation id. */
+    private long depositAndHold(String deposit, String hold) {
+        issuerService.deposit(sam, new BigDecimal(deposit));
+        return issuerService.authorise(newCard(sam), new BigDecimal(hold), "Bean Co").id();
+    }
+
     /** Tries a capture that must be refused, and checks that no money or hold changed. */
-    private void assertCaptureRefused(long authId, String amount, CaptureStatus reason) {
+    private void assertCaptureRefused(long authId, String amount, HoldOutcome reason) {
         long payable = ledgerService.findInternalAccount(Bank.NAP, SystemAccount.PAYABLE_TO_NETWORK);
         BigDecimal samBefore = ledgerService.balance(sam);
         BigDecimal heldBefore = heldFor(sam);

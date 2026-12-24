@@ -4,7 +4,6 @@ import io.github.w1ll1am18.paymentssimulator.Amounts;
 import io.github.w1ll1am18.paymentssimulator.ledger.LedgerService;
 import io.github.w1ll1am18.paymentssimulator.ledger.SerializableTx;
 import io.github.w1ll1am18.paymentssimulator.ledger.enums.Bank;
-import io.github.w1ll1am18.paymentssimulator.ledger.enums.CauseKind;
 import io.github.w1ll1am18.paymentssimulator.ledger.enums.SystemAccount;
 import io.github.w1ll1am18.paymentssimulator.ledger.records.Cause;
 import io.github.w1ll1am18.paymentssimulator.ledger.records.Entry;
@@ -115,7 +114,7 @@ public class IssuerService {
         });
     }
 
-    public CaptureResult capture(long authorisationId, BigDecimal amount) {
+    public HoldResult capture(long authorisationId, BigDecimal amount) {
         //Validate amount
         Amounts.requireValid(amount, "capture");
 
@@ -129,7 +128,14 @@ public class IssuerService {
 
             long payable = ledgerService.findInternalAccount(ISSUER_BANK, SystemAccount.PAYABLE_TO_NETWORK);
             ledgerService.post(entry(Cause.capture(authorisationId), accountId.get(), payable, amount));
-            return new CaptureResult(authorisationId, CaptureStatus.SUCCESS);
+            return new HoldResult(authorisationId, HoldOutcome.SUCCESS);
+        });
+    }
+
+    public HoldResult release(long authorisationId) {
+        return tx.run("release", () -> {
+            if (!releaseIfActive(authorisationId)) return refusal(authorisationId);
+            return new HoldResult(authorisationId, HoldOutcome.SUCCESS);
         });
     }
 
@@ -155,28 +161,34 @@ public class IssuerService {
         .optional();
     }
 
+    private boolean releaseIfActive(long authorisationId) {
+        return jdbc.sql("UPDATE issuer_active_hold SET status = 'RELEASED' WHERE id = ?")
+                .param(authorisationId)
+                .update() == 1;
+    }
+
     private Entry entry(Cause cause, long debitAccount, long creditAccount, BigDecimal amount) {
         return new Entry(Bank.NAP, cause, "AUD",
                 List.of(new Posting(debitAccount, amount), new Posting(creditAccount, amount.negate())),
                 null);
     }
 
-    private CaptureResult refusal(long authorisationId) {
+    private HoldResult refusal(long authorisationId) {
         Optional<HoldState> found = getHoldState(authorisationId);
         if (found.isEmpty()) {
-            return new CaptureResult(authorisationId, CaptureStatus.NOT_FOUND);
+            return new HoldResult(authorisationId, HoldOutcome.NOT_FOUND);
         }
 
         HoldState hold = found.get();
-        CaptureStatus reason = switch (hold.status()) {
-            case CAPTURED -> CaptureStatus.ALREADY_CAPTURED;
-            case RELEASED -> CaptureStatus.ALREADY_RELEASED;
-            case DECLINED -> CaptureStatus.NOT_APPROVED;
-            case EXPIRED  -> CaptureStatus.HOLD_EXPIRED;
+        HoldOutcome reason = switch (hold.status()) {
+            case CAPTURED -> HoldOutcome.ALREADY_CAPTURED;
+            case RELEASED -> HoldOutcome.ALREADY_RELEASED;
+            case DECLINED -> HoldOutcome.NOT_APPROVED;
+            case EXPIRED  -> HoldOutcome.HOLD_EXPIRED;
             case APPROVED -> hold.pastDeadline()
-                    ? CaptureStatus.HOLD_EXPIRED
-                    : CaptureStatus.EXCEEDS_HOLD;
+                    ? HoldOutcome.HOLD_EXPIRED
+                    : HoldOutcome.EXCEEDS_HOLD;
         };
-        return new CaptureResult(authorisationId, reason);
+        return new HoldResult(authorisationId, reason);
     }
 }

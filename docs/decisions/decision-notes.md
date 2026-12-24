@@ -10,11 +10,11 @@ Rough notes I write while building. At the end of each milestone I polish them i
 | 2 | How money is stored | Rough note done; V3 migration done |
 | 3 | Audit trail | Rough note done |
 | 4 | Where rules are enforced | Rough note done |
-| 5 | Holds outside the ledger | Rough note done; built (V5, authorise, capture); proof measured 22 and 24 Dec |
+| 5 | Holds outside the ledger | Rough note done; built (V5, authorise, capture, release); proof measured 22 and 24 Dec |
 | 6 | Concurrency control for balance checks (headline) | Rough note done; built; proof measured; mini mock done 16 Dec |
 | 7 | Architecture: modular monolith and in process message bus | To write |
 | 8 | Idempotency (headline) | Ledger half done and measured; request keys in milestone 2 |
-| 9 | Authorisation status as a state machine | Rough note done 17 Dec; capture built and tested 24 Dec; release still to build |
+| 9 | Authorisation status as a state machine | Rough note done 17 Dec; capture and release built; proof measured 24 Dec |
 | 10 | Timeouts, retries and reversals | Milestone 2 |
 
 ---
@@ -138,7 +138,7 @@ I chose both, with each doing a different job. The time check is what decides th
 **One definition of an active hold (built: issuer_active_hold in V5)**
 The time rule needs to live in one place so no query forgets it. It's a view, defined as status = 'APPROVED' AND expires_at > now(). A view is just a saved query: it stores nothing and runs fresh every time it's read, so it's always current. The deadline is set by the database clock (now() plus the window), the same clock the view compares against.
 
-Every money query reads from the view. Capture updates through it too, and release will do the same, for example UPDATE issuer_active_hold SET status = 'CAPTURED' WHERE id = ?. Postgres adds the view's filter to the update, so an expired, released or already captured hold matches 0 rows, and 0 rows means refuse.
+Every money query reads from the view. Capture and release both update through it too, for example UPDATE issuer_active_hold SET status = 'CAPTURED' WHERE id = ?. Postgres adds the view's filter to the update, so an expired, released or already captured hold matches 0 rows, and 0 rows means refuse.
 
 The view only protects queries that use it. A query that goes to the table directly skips the rule, so the expiry tests are the real safety net. The alternative is a single Java method that holds the condition. It has the same limit and only covers Java code, while the view also covers manual SQL and other modules. A materialised view is the wrong tool here, because it stores its results and goes stale, the same problem as the job on its own. If someone asks what stops people bypassing the view: a database user with no direct access to the table, which is overkill for this project.
 
@@ -166,7 +166,7 @@ Two payments hit the same account at the same moment. Both read the old balance,
 **Options**
 1. Row lock with SELECT FOR UPDATE. The second payment waits for the first.
 2. Optimistic locking with a version column. Nothing waits, and a version mismatch at write time means retry. Fastest when clashes are rare.
-3. SERIALIZABLE isolation. Nothing waits. Postgres cancels one of the clashing transactions (SQL state 40001) and my code retries it.
+3. SERIALIZABLE isolation. Reads never wait. Postgres cancels one of the clashing transactions (SQL state 40001) and my code retries it. (Two updates to the same row still queue for a moment, then the second is cancelled.)
 
 **Choice: SERIALIZABLE**
 Available balance comes from two tables, ledger postings and active holds, and there's no single row whose lock naturally covers both. With row locks, every path that touches either table has to remember to lock the same row first, and one forgotten lock silently brings the race back. SERIALIZABLE catches the clash whether anyone remembered or not. It also adds no columns, and with an insert only ledger, deadlocks are very unlikely.
@@ -259,7 +259,7 @@ The main reason is consistent answers to resends. Performance is a small bonus.
 The same update handles this with one more condition, amount >= the captured amount, so it's also just 0 rows. CHECK (captured_amount <= amount) in V5 stays as the backstop, because it refuses with an exception.
 
 **What a refusal is**
-It's only the answer sent back to the merchant. Nothing is posted and the hold isn't changed. There are two separate lists: AuthorisationStatus is the state of the hold, and CaptureStatus is what I tell the merchant. When the update matches 0 rows, the code reads the row and translates one into the other. The reason matters: ALREADY_RELEASED means no money moved, while ALREADY_CAPTURED means it did, so a merchant should never treat that one as a failed payment. Refusals aren't stored anywhere until idempotency keys exist in milestone 2.
+It's only the answer sent back to the merchant. Nothing is posted and the hold isn't changed. There are two separate lists: AuthorisationStatus is the state of the hold, and HoldOutcome is what I tell the merchant. Capture and release share the same outcomes. When the update matches 0 rows, the code reads the row and translates one into the other. The reason matters: ALREADY_RELEASED means no money moved, while ALREADY_CAPTURED means it did, so a merchant should never treat that one as a failed payment. Refusals aren't stored anywhere until idempotency keys exist in milestone 2.
 
 **Trade off**
 Every status change has to be written with the condition. If someone writes an update without it, the database won't stop them, so tests are the safety net. A trigger could be added later purely as a backstop for that kind of bug. The code also has to treat 0 rows as a normal answer and then work out why, by reading the row.
@@ -276,9 +276,17 @@ In every refusal below, Sam's balance, payable to network and cash are unchanged
 | On a declined authorisation | NOT_APPROVED |
 | On an id that doesn't exist | NOT_FOUND |
 
-**Proof (planned, with release)**
-- A release after a capture is refused.
-- A capture and a release of the same hold at the same moment: exactly one wins.
+**Proof: release (24 Dec, IssuerServiceTest)**
+- Release a hold of 50 on a posted balance of 200: SUCCESS, held drops to 0, and nothing moves in the ledger.
+- Release after a capture: ALREADY_CAPTURED, and Sam still pays the 50 once.
+- Release twice: SUCCESS, then ALREADY_RELEASED.
+
+**Proof: capture against release (24 Dec, IssuerServiceTest)**
+A capture and a release of the same hold raced 100 times. Exactly one won every time: capture 57, release 43. The balance matched the winner in every run (150 if captured, 200 if released) and held always ended at 0. 99 of 100 runs needed a retry, so they really overlapped.
+
+What happens in the race: both start with an update to the same row, so whichever gets there first locks it. The other waits, gets cancelled with 40001, retries, sees the hold is no longer active, and refuses with the right reason.
+
+What this proves is the conditional update. It would be safe at READ COMMITTED too: in a side check (a separate script, outside my test suite) the loser simply matched 0 rows there, with no retry. SERIALIZABLE is needed for the balance check in decision 6, where two taps insert different rows and there's no shared row to clash on.
 
 ---
 
