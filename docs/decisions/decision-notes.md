@@ -171,6 +171,18 @@ Two payments hit the same account at the same moment. Both read the old balance,
 **Choice: SERIALIZABLE**
 Available balance comes from two tables, ledger postings and active holds, and there's no single row whose lock naturally covers both. With row locks, every path that touches either table has to remember to lock the same row first, and one forgotten lock silently brings the race back. SERIALIZABLE catches the clash whether anyone remembered or not. It also adds no columns, and with an insert only ledger, deadlocks are very unlikely.
 
+**How it works**
+My code and Postgres have separate jobs. My code knows the rule: read the total, add this amount, refuse if it's too much. Postgres has no idea that rule exists. It only makes sure the result is the same as if the transactions had run one after the other.
+
+Postgres takes notes on what each transaction reads, including the place in the index where new matching rows would go. It then checks every write against those notes, without reading anything again. If two transactions each write something the other one read, no order of running them one after the other makes sense, so it cancels one with 40001. The retry reads the new total, and my code makes the real decision.
+
+Example: two taps of 150 against 200 available. Both read 200 and both insert a hold. Postgres cancels one, the retry reads 50, and my code declines it.
+
+It never looks at the amounts. Two taps of 10 at the same moment can also clash, even though both fit. One gets retried and then approved. So a cancellation never means "too much money", it means "what you read has changed, check again".
+
+**When a conditional update is enough**
+It depends on what the rule is about. If it's about one row (is this hold still APPROVED?), both requests fight over that row and a conditional update handles it (decision 9). If it's about a total across many rows (do the holds fit the balance?), each request inserts its own new row and there's nothing shared to fight over, so I need SERIALIZABLE.
+
 **Retry design**
 - **Where:** the retry loop sits outside the transaction, so every attempt gets a fresh one. After a 40001, Postgres treats the transaction as dead. The error often arrives at commit, which in Spring happens after the method has returned, so a retry inside the method would never even see it. The wrapper refuses to start if a transaction is already open.
 - **What:** only SQL states 40001 (serialization failure) and 40P01 (deadlock), checked on the SQLException itself. Business outcomes like insufficient funds and bugs like trigger failures are never retried. A duplicate cause means it was already posted, so it counts as done.
