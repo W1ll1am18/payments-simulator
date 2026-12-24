@@ -5,10 +5,13 @@ import io.github.w1ll1am18.paymentssimulator.ledger.LedgerService;
 import io.github.w1ll1am18.paymentssimulator.ledger.SerializableTx;
 import io.github.w1ll1am18.paymentssimulator.ledger.enums.Bank;
 import io.github.w1ll1am18.paymentssimulator.ledger.enums.SystemAccount;
+import io.github.w1ll1am18.paymentssimulator.ledger.exceptions.RetriesExhaustedException;
 import io.github.w1ll1am18.paymentssimulator.ledger.records.Cause;
 import io.github.w1ll1am18.paymentssimulator.ledger.records.Entry;
 import io.github.w1ll1am18.paymentssimulator.ledger.records.Posting;
 import org.jspecify.annotations.NonNull;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
 
@@ -22,6 +25,7 @@ public class IssuerService {
     private final JdbcClient jdbc;
     private final SerializableTx tx;
     private final LedgerService ledgerService;
+    private static final Logger log = LoggerFactory.getLogger(IssuerService.class);
 
     // One issuer (NAP) for now. If a second issuing bank is added,
     // work the bank out from the account instead (add LedgerService.bankOf).
@@ -63,55 +67,59 @@ public class IssuerService {
 
     public AuthorisationResult authorise(String cardNumber, BigDecimal amount, String merchant) {
         Amounts.requireValid(amount, "authorisation");
-
-        //Get authorisation result from card and issuer
-        return tx.run("authorise", () -> {
-            tx.requireSerializable();
-            //Find card. Check ledgerID and cardID exist first
-            Optional<CardAccount> card = jdbc.sql("""
+        try {
+            //Get authorisation result from card and issuer
+            return tx.run("authorise", () -> {
+                tx.requireSerializable();
+                //Find card. Check ledgerID and cardID exist first
+                Optional<CardAccount> card = jdbc.sql("""
             SELECT id, ledger_account_id FROM issuer_card WHERE card_number = ?""")
-                    .param(cardNumber)
-                    .query((rs, row) -> new CardAccount(rs.getLong("id"), rs.getLong("ledger_account_id")))
-                    .optional();
+                        .param(cardNumber)
+                        .query((rs, row) -> new CardAccount(rs.getLong("id"), rs.getLong("ledger_account_id")))
+                        .optional();
 
-            if (card.isEmpty()) {
-                return new AuthorisationResult(null, AuthorisationStatus.DECLINED, "CARD_NOT_FOUND");
-            }
+                if (card.isEmpty()) {
+                    return new AuthorisationResult(null, AuthorisationStatus.DECLINED, "CARD_NOT_FOUND");
+                }
 
-            //Get posted balance
-            CardAccount c = card.get();
-            long accountId = c.accountId();
-            long cardId = c.cardId();
-            BigDecimal postedBalance = ledgerService.balance(accountId);
+                //Get posted balance
+                CardAccount c = card.get();
+                long accountId = c.accountId();
+                long cardId = c.cardId();
+                BigDecimal postedBalance = ledgerService.balance(accountId);
 
-            //Get holds total
-            BigDecimal heldBalance = jdbc.sql("""
+                //Get holds total
+                BigDecimal heldBalance = jdbc.sql("""
                 SELECT coalesce(sum(amount), 0) FROM issuer_active_hold WHERE ledger_account_id = ?
             """).params(accountId).query(BigDecimal.class).single();
 
-            String insufficientFunds = "INSUFFICIENT_FUNDS";
-            BigDecimal availableBalance = postedBalance.subtract(heldBalance);
-            //If amount held is more than available balance
-            if (amount.compareTo(availableBalance) > 0) {
-                long authId = jdbc.sql("""
+                String insufficientFunds = "INSUFFICIENT_FUNDS";
+                BigDecimal availableBalance = postedBalance.subtract(heldBalance);
+                //If amount held is more than available balance
+                if (amount.compareTo(availableBalance) > 0) {
+                    long authId = jdbc.sql("""
                     INSERT INTO issuer_authorisation (card_id, ledger_account_id, amount, currency, merchant, status, decline_reason)
                     VALUES (?, ?, ?, 'AUD', ?, ?, ?)
                     RETURNING id""")
-                        .params(cardId, accountId, amount, merchant, AuthorisationStatus.DECLINED.name(), insufficientFunds)
-                        .query(Long.class).single();
+                            .params(cardId, accountId, amount, merchant, AuthorisationStatus.DECLINED.name(), insufficientFunds)
+                            .query(Long.class).single();
 
-                return new AuthorisationResult(authId, AuthorisationStatus.DECLINED, insufficientFunds);
-            }
+                    return new AuthorisationResult(authId, AuthorisationStatus.DECLINED, insufficientFunds);
+                }
 
-            long authId = jdbc.sql("""
+                long authId = jdbc.sql("""
                 INSERT INTO issuer_authorisation (card_id, ledger_account_id, amount, currency, merchant, status, expires_at)
                 VALUES (?, ?, ?, 'AUD', ?, ?, now() + make_interval(days => ?))
                 RETURNING id""")
-                    .params(cardId, accountId, amount, merchant, AuthorisationStatus.APPROVED.name(), HOLD_WINDOW_DAYS)
-                    .query(Long.class).single();
+                        .params(cardId, accountId, amount, merchant, AuthorisationStatus.APPROVED.name(), HOLD_WINDOW_DAYS)
+                        .query(Long.class).single();
 
-            return new AuthorisationResult(authId, AuthorisationStatus.APPROVED, null);
-        });
+                return new AuthorisationResult(authId, AuthorisationStatus.APPROVED, null);
+            });
+        } catch (RetriesExhaustedException e) {
+            log.warn("authorise gave up after repeated clashes", e);
+            return new AuthorisationResult(null, AuthorisationStatus.DECLINED, "SYSTEM_ERROR");
+        }
     }
 
     public HoldResult capture(long authorisationId, BigDecimal amount) {

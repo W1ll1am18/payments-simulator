@@ -5,6 +5,7 @@ import io.github.w1ll1am18.paymentssimulator.ledger.LedgerService;
 import io.github.w1ll1am18.paymentssimulator.ledger.SerializableTx;
 import io.github.w1ll1am18.paymentssimulator.ledger.enums.Bank;
 import io.github.w1ll1am18.paymentssimulator.ledger.enums.SystemAccount;
+import io.github.w1ll1am18.paymentssimulator.ledger.exceptions.RetriesExhaustedException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -20,6 +21,9 @@ import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+import static org.mockito.ArgumentMatchers.any;
 
 @SpringBootTest
 @Import(PostgresTestConfig.class)
@@ -193,6 +197,21 @@ class IssuerServiceTest {
         }
 
         System.out.println("Issuer double spend: " + runsThatClashed + " of " + runs + " runs needed a retry");
+    }
+
+    @Test
+    void declinesWithSystemErrorWhenRetriesRunOut() {
+        SerializableTx alwaysClashes = mock(SerializableTx.class);
+        when(alwaysClashes.run(any(), any()))
+                .thenThrow(new RetriesExhaustedException("authorise", 5, null));
+        IssuerService issuer = new IssuerService(jdbc, alwaysClashes, ledgerService);
+
+        AuthorisationResult result = issuer.authorise(newCard(sam), new BigDecimal("50.00"), "Bean Co");
+
+        assertThat(result.status()).isEqualTo(AuthorisationStatus.DECLINED);
+        assertThat(result.declineReason()).isEqualTo("SYSTEM_ERROR");
+        assertThat(result.id()).isNull();
+        assertThat(heldFor(sam)).isEqualByComparingTo("0");
     }
 
     // ---------- capture ----------
