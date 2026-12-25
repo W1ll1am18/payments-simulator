@@ -390,6 +390,27 @@ class IssuerServiceTest {
                 + ", " + runsThatClashed + " runs needed a retry");
     }
 
+    // ---------- triggers ----------
+
+    @Test
+    void cannotAddPostingToCommittedEntry() {
+        //Deposit
+        long depositId = issuerService.deposit(sam, new BigDecimal("200.00"));
+
+        //Find the entry
+        long entryId = depositEntryId(depositId);
+
+        //Manual SQL tries to add a line to the old entry
+        assertThatThrownBy(() -> jdbc.sql("""
+        INSERT INTO ledger_posting (entry_id, account_id, amount, currency)
+        VALUES (?, ?, ?, 'AUD')""")
+                .params(entryId, sam, new BigDecimal("10.00"))
+                .update())
+                .hasMessageContaining("already committed");
+
+        assertThat(ledgerService.balance(sam)).isEqualByComparingTo("200");
+    }
+
 
     // ---------- helpers ----------
 
@@ -416,6 +437,16 @@ class IssuerServiceTest {
         } catch (Exception e) {
             return e;
         }
+    }
+
+    /** The ledger entry that a deposit created. */
+    private long depositEntryId(long depositId) {
+        return jdbc.sql("""
+            SELECT id FROM ledger_entry
+            WHERE bank = 'NAP' AND cause_kind = 'DEPOSIT' AND cause_id = ?""")
+                .param(depositId)
+                .query(Long.class)
+                .single();
     }
 
     /** Runs an action that must be refused, and checks that no money or hold changed. */
